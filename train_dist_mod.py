@@ -399,24 +399,19 @@ class TrainTester(BaseTrainTester):
             )
 
         return None
-    
-# def seed_all(seed=3407):
-#     torch.manual_seed(seed)
-#     torch.cuda.manual_seed(seed)
-#     torch.cuda.manual_seed_all(seed)
-#     np.random.seed(seed)
-#     random.seed(seed)
-#     os.environ['PYTHONHASHSEED'] = str(seed)
-#     torch.backends.cudnn.enabled = True
-#     torch.backends.cudnn.benchmark = False
-#     torch.backends.cudnn.deterministic = True
+def seed_all(seed):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+    torch.backends.cudnn.enabled = True
+    torch.backends.cudnn.benchmark = False
+    torch.backends.cudnn.deterministic = True
 
 
 if __name__ == '__main__':
     # huggingface
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
-    
-    # seed_all(0)
     
     opt = parse_option()
 
@@ -431,10 +426,9 @@ if __name__ == '__main__':
     # https://github.com/open-mmlab/mmcv/issues/1969#issuecomment-1304721237
     torch.distributed.init_process_group(backend='nccl', init_method='env://', timeout=datetime.timedelta(seconds=5400))
     
-    # cudnn
-    torch.backends.cudnn.enabled = True
-    torch.backends.cudnn.benchmark = True
-    torch.backends.cudnn.deterministic = True
+    process_seed = opt.rng_seed + dist.get_rank()
+    seed_all(process_seed)
+    print(f'Random seed: {process_seed} (base={opt.rng_seed}, rank={dist.get_rank()})')
 
     cfg_from_yaml_file('wandb_config.yaml', model_cfg)
 

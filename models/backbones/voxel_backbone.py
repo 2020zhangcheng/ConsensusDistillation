@@ -566,6 +566,15 @@ class VoxelSetAbstraction(nn.Module):
         for k, src_name in enumerate(self.SA_layer_names):
             cur_coords = batch_dict['multi_scale_3d_features'][src_name].indices
             cur_features = batch_dict['multi_scale_3d_features'][src_name].features.contiguous()
+            if not self.training:
+                # Ball query truncates neighbors in storage order; spconv row order is unstable.
+                spatial_shape = batch_dict['multi_scale_3d_features'][src_name].spatial_shape
+                sort_key = cur_coords[:, 0].to(torch.int64)
+                for axis, extent in enumerate(spatial_shape, start=1):
+                    sort_key = sort_key * int(extent) + cur_coords[:, axis].to(torch.int64)
+                order = torch.argsort(sort_key)
+                cur_coords = cur_coords[order]
+                cur_features = cur_features[order].contiguous()
 
             xyz = common_utils.get_voxel_centers(
                 cur_coords[:, 1:4], downsample_times=self.downsample_times_map[src_name],
