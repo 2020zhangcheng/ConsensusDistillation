@@ -9,6 +9,7 @@
 # Licensed under the MIT License.
 # ------------------------------------------------------------------------
 import copy
+import os
 import numpy as np
 import math
 import torch
@@ -83,6 +84,7 @@ class PVGround(nn.Module):
         # roi=None keeps the original 1024-seed pipeline untouched.
         self.roi_cfg = dict(roi) if roi else None
         self.roi_enabled = bool(self.roi_cfg and self.roi_cfg.get('enabled', True))
+        self.roi_gate_signals = ()
         if self.roi_enabled:
             self.roi_num_points = int(self.roi_cfg.get('num_points', 256))
             self.roi_topk = int(self.roi_cfg.get('topk', 32))
@@ -104,6 +106,17 @@ class PVGround(nn.Module):
             self.roi_radius_min = float(self.roi_cfg.get('radius_min', 0.4))
             self.roi_radius_max = float(self.roi_cfg.get('radius_max', 2.0))
             self.roi_topm = int(self.roi_cfg.get('topm', 4))
+            # dilation (m) of every side of the GT box, only used by the
+            # oracle selector ``gt_box`` (upper bound of the ROI idea)
+            self.roi_gt_margin = float(self.roi_cfg.get('gt_margin', 1.0))
+            # seed / call counter of the unrelated-region control
+            # (``random_box``): every forward draws a new random centre
+            self.roi_random_seed = int(self.roi_cfg.get('random_seed', 0))
+            self._roi_step = 0
+            # gate signals: confidence statistics of the *no-ROI* pass used to
+            # decide whether the ROI should be added for a given sample
+            _gate = self.roi_cfg.get('gate_signals', ())
+            self.roi_gate_signals = tuple(_gate) if _gate else ()
             # strength of the entropy-gradient modulation used by fuse_gate:
             #   R = rank(f) * (1 + alpha * rank(s)) / (1 + alpha)
             # alpha = 0 -> field only, larger -> the competition-sensitive seeds
@@ -530,6 +543,7 @@ class PVGround(nn.Module):
         return {
             'score': score,                # (B, N) or None (no-grad selectors)
             'grad': grad,                  # (B, N, C) or None
+            'rank_selection_entropy_norm': (-(sel_prob.detach().float() * sel_prob.detach().float().clamp_min(1e-12).log()).sum(dim=1) / sel_prob.new_tensor(float(sel_prob.size(1)), dtype=torch.float32).clamp_min(2.0).log()),
             'sel_prob': sel_prob,          # (B, Q) P(q|m), evaluator criterion
             'pred_center': rank_end_points['last_center'].detach().float(),
             'pred_size': rank_end_points['last_pred_size'].detach().float(),
@@ -589,7 +603,8 @@ class PVGround(nn.Module):
 
     def _sample_roi_region(self, points_xyz, seed_features_cn, cloud_xyz,
                            text_feats, text_padding_mask, positive_map,
-                           detected_feats=None, detected_mask=None):
+                           detected_feats=None, detected_mask=None,
+                           cached_ranking=None):
         """ROI -> FPS points, appended to the 1024 seeds.
 
         Three rankings are supported:
@@ -613,10 +628,12 @@ class PVGround(nn.Module):
         # 'field' ranking only needs the boxes of the same ranking pass, so the
         # extra backward through the decoder is skipped (identical results).
         need_grad = self.roi_selector != 'field'
-        ranking = self._selection_entropy_seed_score(
-            points_xyz, seed_features_cn, text_feats, text_padding_mask,
-            positive_map, detected_feats=detected_feats, detected_mask=detected_mask,
-            need_grad=need_grad)
+        ranking = cached_ranking
+        if ranking is None:
+            ranking = self._selection_entropy_seed_score(
+                points_xyz, seed_features_cn, text_feats, text_padding_mask,
+                positive_map, detected_feats=detected_feats, detected_mask=detected_mask,
+                need_grad=need_grad)
         score = ranking['score']
 
         if self.roi_selector == 'entropy':
@@ -682,11 +699,338 @@ class PVGround(nn.Module):
             roi['centers'] = geo['centers'].float()
             roi['radii'] = geo['radii'].float()
 
+        roi['rank_selection_entropy_norm'] = ranking['rank_selection_entropy_norm']
+
         if roi['points'].shape[1] != self.roi_num_points:
             raise RuntimeError(
                 f'ROI sampling produced {roi["points"].shape[1]} points, '
                 f'expected {self.roi_num_points}')
         return roi
+
+    def _sample_box_region(self, cloud_xyz, boxes, tag='gt_box'):
+        """Oracle ROI from one box per sample, dilated by ``roi_gt_margin``.
+
+        Everything else -- FPS over the original cloud, feature gathering, the
+        second cross-modal encoding -- stays identical to the ROI variant; only
+        the localisation prior is replaced by a box.  No model forward /
+        backward is needed here.
+
+        Args:
+            cloud_xyz: ``(B, N, 3)`` original point cloud.
+            boxes: ``(B, 6)`` box ``[cx, cy, cz, sx, sy, sz]``.
+        """
+        from utils import roi_sampling as rs
+
+        if boxes is None:
+            raise RuntimeError(
+                f"roi_selector='{tag}' needs the per-sample box "
+                '(centre + size) in ``inputs``')
+        boxes = boxes.to(device=cloud_xyz.device, dtype=torch.float32)
+        if boxes.dim() != 2 or boxes.shape[-1] != 6:
+            raise RuntimeError(
+                f'{tag} boxes must be (B, 6), got {tuple(boxes.shape)}')
+        centers = boxes[:, :3].unsqueeze(1)                    # (B, 1, 3)
+        sizes = boxes[:, 3:].unsqueeze(1)                      # (B, 1, 3)
+
+        roi = rs.sample_box_roi_points_torch(
+            cloud_xyz.detach().float(), centers, sizes,
+            num_samples=self.roi_num_points, margin=self.roi_gt_margin,
+            max_margin=max(self.roi_gt_margin, self.roi_max_radius))
+        roi = dict(roi)
+        roi['top_seed_indices'] = None      # no seed ranking: pure localisation oracle
+        roi['score'] = None
+        roi['reliability'] = None
+        roi['field_rank'] = None
+        roi['centers'] = centers.float()
+        roi['radii'] = roi['radius_used'].float()
+
+        if roi['points'].shape[1] != self.roi_num_points:
+            raise RuntimeError(
+                f'{tag} ROI sampling produced {roi["points"].shape[1]} points, '
+                f'expected {self.roi_num_points}')
+        return roi
+
+    def _sample_gt_box_region(self, cloud_xyz, gt_boxes):
+        """Oracle ROI: the GT target box dilated by ``roi_gt_margin`` metres."""
+        return self._sample_box_region(cloud_xyz, gt_boxes, tag='gt_box')
+
+    def _sample_distractor_region(self, cloud_xyz, gt_boxes, dis_boxes,
+                                  dis_mask):
+        """Counterfactual ROI: a **same-class distractor** box (+ margin).
+
+        Multiple samples use the first same-class distractor of the scene as
+        the ROI centre; Unique samples (no distractor at all) fall back to the
+        GT box.  Compared with ``gt_box`` on the Multiple subset this isolates
+        the effect of *where* the re-sampled evidence comes from: if the
+        prediction follows the distractor, the re-sampling acts as evidence,
+        otherwise the box/language prior dominates.
+        """
+        if dis_boxes is None or dis_mask is None:
+            raise RuntimeError(
+                "roi_selector='distractor' needs inputs['roi_distractor_boxes']"
+                " and inputs['roi_distractor_mask']")
+        dis_boxes = dis_boxes.to(device=cloud_xyz.device, dtype=torch.float32)
+        valid = dis_mask.to(device=cloud_xyz.device).bool()
+        if dis_boxes.dim() != 3 or dis_boxes.shape[-1] != 6:
+            raise RuntimeError(
+                f'roi_distractor_boxes must be (B, K, 6), '
+                f'got {tuple(dis_boxes.shape)}')
+        has = valid.any(-1)                                    # (B,)
+        first = valid.float().argmax(-1).view(-1, 1, 1).expand(-1, 1, 6)
+        boxes = torch.gather(dis_boxes, 1, first).squeeze(1)    # (B, 6)
+        if gt_boxes is None:
+            raise RuntimeError(
+                "roi_selector='distractor' needs inputs['roi_gt_boxes'] as "
+                'the Unique-sample fallback')
+        boxes = torch.where(has.unsqueeze(-1), boxes,
+                            gt_boxes.to(device=cloud_xyz.device,
+                                        dtype=torch.float32))
+        roi = self._sample_box_region(cloud_xyz, boxes, tag='distractor')
+        roi['box_source'] = has          # True = distractor box, False = GT
+        return roi
+
+    def _entropy_gate_threshold(self, inputs):
+        raw = os.environ.get('EGRET_ENTROPY_GATE_THRESHOLD')
+        if raw is None:
+            return None
+        try:
+            threshold = float(raw)
+        except ValueError as exc:
+            raise ValueError('EGRET_ENTROPY_GATE_THRESHOLD 必须为有限数值') from exc
+        if not math.isfinite(threshold):
+            raise ValueError('EGRET_ENTROPY_GATE_THRESHOLD 必须为有限数值')
+        if self.training:
+            raise RuntimeError('熵门控仅支持 eval，请先调用 model.eval()')
+        if inputs['batch_size'] != 1:
+            raise RuntimeError('熵门控要求每进程 local batch B=1，不是全局 batch')
+        if not self.roi_enabled:
+            raise RuntimeError('熵门控要求 roi_enabled=True')
+        if self.roi_selector != 'field':
+            raise RuntimeError("熵门控要求 roi_selector='field'")
+        if self.roi_num_points != 256:
+            raise RuntimeError('熵门控要求 roi_num_points=256')
+        return threshold
+
+    def _sample_random_region(self, cloud_xyz, gt_boxes, num_candidates=32,
+                              min_points=None):
+        """Unrelated-region control: random centre, GT-box-sized ROI.
+
+        The box keeps the size of ``GT + 2 * roi_gt_margin`` (the same extent as
+        the ``gt_box`` ROIs) but its centre is a **random point of the scene**,
+        chosen so that the box
+          * does not overlap the GT+margin region (strict), falling back to
+            "does not overlap the GT box" and finally to the candidate farthest
+            from the GT, and
+          * contains at least ``min_points`` original points, so the ROI is
+            never an empty region.
+
+        This answers "does adding unrelated points hurt?" without any oracle
+        localisation information.
+        """
+        from utils import roi_sampling as rs
+
+        if gt_boxes is None:
+            raise RuntimeError(
+                "roi_selector='random_box' needs inputs['roi_gt_boxes'] "
+                '(GT target box, centre + size)')
+        gt = gt_boxes.to(device=cloud_xyz.device, dtype=torch.float32)
+        cloud = cloud_xyz.detach().float()
+        B, N, _ = cloud.shape
+        min_points = int(self.roi_num_points if min_points is None else min_points)
+
+        half_gt = gt[:, 3:] * 0.5                       # (B, 3)
+        half_roi = half_gt + float(self.roi_gt_margin)  # size = GT + 2*margin
+        sizes = (half_roi * 2.0).unsqueeze(1)           # (B, 1, 3)
+
+        # ---- candidate centres: random cloud points ----------------------
+        self._roi_step += 1
+        gen = torch.Generator(device=cloud.device)
+        gen.manual_seed(int(self.roi_random_seed) * 100003 + self._roi_step)
+        idx = torch.randint(0, N, (B, num_candidates), generator=gen,
+                            device=cloud.device)
+        cand = torch.gather(cloud, 1, idx.unsqueeze(-1).expand(-1, -1, 3))
+
+        # ---- exclusion zone ----------------------------------------------
+        # strict: no overlap with the GT+margin region (both half sizes add up)
+        gap_strict = (2.0 * half_roi)[:, None, :]       # (B, 1, 3)
+        sep_strict = (cand - gt[:, None, :3]).abs() > gap_strict + 1e-6
+        sep_strict = sep_strict.any(-1)                 # (B, K)
+        # loose fallback: no overlap with the plain GT box
+        gap_loose = (half_roi + half_gt)[:, None, :]
+        sep_loose = ((cand - gt[:, None, :3]).abs()
+                     > gap_loose + 1e-6).any(-1)        # (B, K)
+
+        # ---- number of original points inside each candidate box ---------
+        hx = half_roi[:, 0].view(-1, 1, 1)              # (B, 1, 1)
+        hy = half_roi[:, 1].view(-1, 1, 1)
+        hz = half_roi[:, 2].view(-1, 1, 1)
+        dx = (cloud[:, :, None, 0] - cand[:, None, :, 0]).abs() <= hx
+        dy = (cloud[:, :, None, 1] - cand[:, None, :, 1]).abs() <= hy
+        dz = (cloud[:, :, None, 2] - cand[:, None, :, 2]).abs() <= hz
+        counts = (dx & dy & dz).sum(1)                  # (B, K)
+
+        ok = sep_strict & (counts >= min_points)
+        pick = ok.float().argmax(-1)                    # first acceptable one
+        has = ok.any(-1)
+        if not bool(has.all()):
+            ok2 = sep_loose & (counts >= min_points)
+            pick = torch.where(has, pick, ok2.float().argmax(-1))
+            has = has | ok2.any(-1)
+        if not bool(has.all()):
+            # last resort: the loosely separated candidate with the most points
+            masked = torch.where(sep_loose, counts,
+                                 counts.new_full((), -1))
+            pick = torch.where(has, pick, masked.argmax(-1))
+
+        centers = torch.gather(cand, 1, pick.view(-1, 1, 1).expand(-1, 1, 3))
+        roi = rs.sample_box_roi_points_torch(
+            cloud, centers, sizes, num_samples=self.roi_num_points,
+            margin=0.0, max_margin=0.0)
+        roi = dict(roi)
+        roi['top_seed_indices'] = None
+        roi['score'] = None
+        roi['reliability'] = None
+        roi['field_rank'] = None
+        roi['centers'] = centers.float()
+        roi['radii'] = roi['radius_used'].float()
+        roi['random_offset'] = (centers[:, 0] - gt[:, :3]).norm(dim=-1)
+        roi['random_clean'] = sep_strict.gather(1, pick.view(-1, 1)).squeeze(1)
+
+        if roi['points'].shape[1] != self.roi_num_points:
+            raise RuntimeError(
+                f'random ROI sampling produced {roi["points"].shape[1]} points, '
+                f'expected {self.roi_num_points}')
+        return roi
+
+    # ------------------------------------------------------------------ #
+    # gate signals: "should the ROI be added for this sample?"
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _pair_iou(box_a, box_b):
+        """Axis-aligned 3D IoU of two ``(B, 6)`` boxes -> ``(B,)``."""
+        amin = box_a[:, :3] - box_a[:, 3:] / 2
+        amax = box_a[:, :3] + box_a[:, 3:] / 2
+        bmin = box_b[:, :3] - box_b[:, 3:] / 2
+        bmax = box_b[:, :3] + box_b[:, 3:] / 2
+        inter = (torch.minimum(amax, bmax)
+                 - torch.maximum(amin, bmin)).clamp(min=0).prod(-1)
+        va = (amax - amin).clamp(min=0).prod(-1)
+        vb = (bmax - bmin).clamp(min=0).prod(-1)
+        return inter / (va + vb - inter).clamp_min(1e-9)
+
+    @classmethod
+    def _pair_iou_all(cls, boxes, ref):
+        """IoU of every ``(B, Q, 6)`` box against ``(B, 1, 6)`` -> ``(B, Q)``."""
+        amin = boxes[..., :3] - boxes[..., 3:] / 2
+        amax = boxes[..., :3] + boxes[..., 3:] / 2
+        bmin = ref[..., :3] - ref[..., 3:] / 2
+        bmax = ref[..., :3] + ref[..., 3:] / 2
+        inter = (torch.minimum(amax, bmax)
+                 - torch.maximum(amin, bmin)).clamp(min=0).prod(-1)
+        va = (amax - amin).clamp(min=0).prod(-1)
+        vb = (bmax - bmin).clamp(min=0).prod(-1)
+        return inter / (va + vb - inter).clamp_min(1e-9)
+
+    def _compute_gate_signals(self, seed_xyz, seed_features, ep, text_feats,
+                              text_padding_mask, positive_map):
+        """Confidence signals of the current (ROI-free) prediction.
+
+        All of them are computed from the model's own output, so at inference
+        time only ``seed_xyz``/text are needed.  Larger values are interpreted
+        as "the model is less certain / the ROI is more likely to help", except
+        ``concentration`` and ``agreement`` where the sign is decided offline.
+        """
+        import utils.roi_sampling as rs
+
+        B = seed_xyz.size(0)
+        device = seed_xyz.device
+        signals = {}
+
+        pmap_np = positive_map                     # numpy, as _query_selection wants
+        pmap = None
+        if pmap_np is not None:
+            pmap = torch.as_tensor(np.asarray(pmap_np), dtype=torch.float32,
+                                   device=device).reshape(B, -1)[:, :256]
+
+        sel_prob = self._query_selection(
+            ep.get('last_proj_queries'), text_feats, text_padding_mask, pmap_np)
+        p = sel_prob.clamp_min(1e-12)
+        signals['entropy'] = -(p * p.log()).sum(-1)
+        signals['maxprob'] = p.max(-1).values
+        k = min(2, p.size(1))
+        topk = p.topk(k, dim=1).values
+        signals['margin'] = (topk[:, 0] - topk[:, 1]) if k > 1 else topk[:, 0]
+
+        # ---- two-head agreement (box IoU of the two rankings' top-1) ------
+        sem_scores = ep['last_sem_cls_scores'].softmax(-1)
+        sim = (ep['last_proj_queries']
+               @ ep['proj_tokens'].transpose(-1, -2) / 0.07).softmax(-1)
+        s_sem = sim.new_zeros(B, sim.size(1), 256)
+        L = min(sim.size(-1), 256)
+        s_sem[:, :, :L] = sim[:, :, :L]
+
+        def comb(s):
+            if pmap is None:
+                return s.mean(-1)
+            return (s * pmap.unsqueeze(1)).sum(-1)
+
+        s_pos, s_sem = comb(sem_scores), comb(s_sem)
+        boxes = torch.cat([ep['last_center'], ep['last_pred_size']], -1)
+        rows = torch.arange(B, device=device)
+        top1_pos = s_pos.argmax(-1)
+        top1_sem = s_sem.argmax(-1)
+        signals['agreement'] = self._pair_iou(
+            boxes[rows, top1_pos], boxes[rows, top1_sem])
+
+        # ---- spatial concentration of the predicted candidates (name 'conc'
+        # because 'concentration' contains 'ratio', which _accumulate_stats
+        # would try to sum as a metric) ----
+        w = sel_prob.unsqueeze(-1)
+        c = ep['last_center'].float()
+        mu = (w * c).sum(1, keepdim=True)
+        var = (w * (c - mu) ** 2).sum(1)
+        spread = var.clamp_min(0).sqrt().mean(-1)
+        signals['conc'] = 1.0 / (1.0 + spread)
+
+        # ---- number of same-class competing candidates --------------------
+        iou_all = self._pair_iou_all(boxes, boxes[rows, top1_sem].unsqueeze(1))
+        same = ((s_sem > 0.5 * s_sem.max(-1, keepdim=True).values)
+                & (iou_all < 0.1))
+        same[rows, top1_sem] = False
+        signals['nsame'] = same.float().sum(-1)
+
+        # ---- entropy-gradient norm (extra decoder pass + backward) --------
+        if 'gradnorm' in self.roi_gate_signals:
+            ranking = self._selection_entropy_seed_score(
+                seed_xyz, seed_features, text_feats, text_padding_mask,
+                None if positive_map is None else np.asarray(positive_map),
+                need_grad=True)
+            score = ranking['score']
+            kk = min(32, score.size(1))
+            signals['gradnorm'] = score.topk(kk, dim=1).values.mean(-1)
+
+        # ---- score mass inside the box-field ROI --------------------------
+        if 'mass' in self.roi_gate_signals:
+            with torch.no_grad():
+                field = rs.proposal_seed_field(
+                    seed_xyz.detach(), ep['last_center'].detach(),
+                    ep['last_pred_size'].detach(), sel_prob.detach(),
+                    top_m=self.roi_topm)
+                rel = rs.rank_normalize(field)
+                geo = rs.select_reliable_roi(
+                    seed_xyz.detach(), rel,
+                    k_max=self.roi_topk, k_min=self.roi_k_min,
+                    nms_radius=self.roi_nms_radius, mass_frac=self.roi_mass_frac,
+                    score_ratio=self.roi_score_ratio, radius_q=self.roi_radius_q,
+                    radius_margin=self.roi_radius_margin,
+                    radius_min=self.roi_radius_min,
+                    radius_max=self.roi_radius_max)
+                mask = rs._union_mask_torch(seed_xyz.detach().float(),
+                                            geo['centers'], geo['radii'])
+                signals['mass'] = ((field * mask.float()).sum(-1)
+                                   / field.sum(-1).clamp_min(1e-8))
+        return {k2: v2.detach() for k2, v2 in signals.items()
+                if k2 in self.roi_gate_signals}
 
     # BRIEF forward.
     def forward(self, inputs):
@@ -706,9 +1050,11 @@ class PVGround(nn.Module):
         Returns:
             end_points: dict
         """
+        gate_threshold = self._entropy_gate_threshold(inputs)
         # STEP 1. vision and text encoding
         end_points, voxel_batch = self._run_backbones(inputs)
         points_xyz = end_points['seed_xyz'].contiguous()        # (B, 1024, 3)
+        seed_xyz_1024 = points_xyz
         points_features = end_points['seed_features']           # (B, 1024, 288)
         text_feats = end_points['text_feats']                   # (B, L, 288)
         text_padding_mask = end_points['text_attention_mask']
@@ -737,20 +1083,60 @@ class PVGround(nn.Module):
         seed_features, text_feats = self._encode_vision(
             points_xyz, points_features, text_feats, text_padding_mask,
             end_points, detected_feats, detected_mask)
+        seed_feats_1024 = seed_features
         
 
         # STEP 3.5. Entropy-gradient guided ROI: 512 extra points, whose voxel
         # features are gathered with the *same* VSA layers and encoded with the
         # *same* cross-modal encoder, then concatenated along the point axis.
-        if self.roi_enabled:
+        cached_ranking = None
+        use_roi = self.roi_enabled
+        if gate_threshold is not None:
+            if points_xyz.size(0) != 1:
+                raise RuntimeError('熵门控要求 seed 张量的每进程 local batch B=1')
             positive_map = inputs.get('positive_map', None)
             if positive_map is not None:
                 positive_map = positive_map[:, 0].detach().float().cpu().numpy()[:, None, :]
+            cached_ranking = self._selection_entropy_seed_score(
+                points_xyz, seed_features, text_feats, text_padding_mask,
+                positive_map, detected_feats=detected_feats,
+                detected_mask=detected_mask, need_grad=False)
+            entropy = cached_ranking['rank_selection_entropy_norm'].detach()
+            if tuple(entropy.shape) != (1,) or not bool(torch.isfinite(entropy).all().item()):
+                raise RuntimeError('rank_selection_entropy_norm 必须为形状 (1,) 的有限真实熵')
+            use_roi = bool((entropy >= gate_threshold).item())
+            end_points['roi_gate_applied'] = entropy.new_tensor([use_roi], dtype=torch.bool)
+            end_points['roi_selection_entropy_norm'] = entropy
+
+        if use_roi:
+            if gate_threshold is None:
+                positive_map = inputs.get('positive_map', None)
+                if positive_map is not None:
+                    positive_map = positive_map[:, 0].detach().float().cpu().numpy()[:, None, :]
             cloud_xyz = end_points['coords']                    # (B, 50000, 3)
-            roi = self._sample_roi_region(
-                points_xyz, seed_features, cloud_xyz, text_feats,
-                text_padding_mask, positive_map,
-                detected_feats=detected_feats, detected_mask=detected_mask)
+            if self.roi_selector == 'gt_box':
+                # oracle upper bound: GT box + roi_gt_margin instead of the
+                # entropy-gradient / box-field ranking
+                roi = self._sample_gt_box_region(
+                    cloud_xyz, inputs.get('roi_gt_boxes', None))
+            elif self.roi_selector == 'distractor':
+                # counterfactual: same geometry, but centred on a same-class
+                # distractor (Unique samples fall back to the GT box)
+                roi = self._sample_distractor_region(
+                    cloud_xyz, inputs.get('roi_gt_boxes', None),
+                    inputs.get('roi_distractor_boxes', None),
+                    inputs.get('roi_distractor_mask', None))
+            elif self.roi_selector == 'random_box':
+                # unrelated-region control: same box size, random centre that
+                # does not overlap the GT+margin region and is not empty
+                roi = self._sample_random_region(
+                    cloud_xyz, inputs.get('roi_gt_boxes', None))
+            else:
+                roi = self._sample_roi_region(
+                    points_xyz, seed_features, cloud_xyz, text_feats,
+                    text_padding_mask, positive_map,
+                    detected_feats=detected_feats, detected_mask=detected_mask,
+                    cached_ranking=cached_ranking)
             roi_xyz = roi['points'].to(points_xyz.dtype)        # (B, 512, 3)
 
             with _fp32_ctx():   # custom CUDA ops are float32 only
@@ -773,11 +1159,20 @@ class PVGround(nn.Module):
                 raise RuntimeError(
                     f'fusion length mismatch: {seed_features.size(-1)} vs {points_xyz.size(1)}')
 
+            if 'rank_selection_entropy_norm' in roi:
+                end_points['roi_selection_entropy_norm'] = roi['rank_selection_entropy_norm'].detach()
             end_points['roi_points_xyz'] = roi_xyz
             end_points['roi_point_indices'] = roi['indices']
-            end_points['roi_seed_indices'] = roi['top_seed_indices']
+            # the oracle selector has no seed ranking at all
+            if roi['top_seed_indices'] is not None:
+                end_points['roi_seed_indices'] = roi['top_seed_indices']
             end_points['roi_num_candidates'] = roi['num_candidates'].detach().float()
             end_points['roi_radius_used'] = roi['radius_used'].detach().float()
+            if 'box_source' in roi:      # distractor selector only
+                end_points['roi_box_source'] = roi['box_source'].detach()
+            if 'random_offset' in roi:   # random_box selector only
+                end_points['roi_random_offset'] = roi['random_offset'].detach()
+                end_points['roi_random_clean'] = roi['random_clean'].detach()
             # NOTE debug-only outputs (no effect on the computation / predictions):
             # ``roi['score']`` is exactly the entropy-gradient score
             # ``s_i = ||dH_sel/dF_i||_2`` produced by
@@ -866,6 +1261,17 @@ class PVGround(nn.Module):
         end_points['last_pred_masks'] = prediction_masks  # bs*[ 256, super_num]
         end_points['adaptive_weights']=adaptive_weight_lists
         end_points['super_xyz_list'] = super_xyz_list 
+
+        # gate signals of this (ROI-free) prediction, for --roi_gate_signal
+        if self.roi_gate_signals:
+            pmap = inputs.get('positive_map', None)
+            if pmap is not None:
+                pmap = pmap[:, 0].detach().float().cpu().numpy()[:, None, :]
+            sig = self._compute_gate_signals(
+                seed_xyz_1024, seed_feats_1024, end_points, text_feats,
+                text_padding_mask, pmap)
+            for key, val in sig.items():
+                end_points[f'gate_{key}'] = val
 
         return end_points
 

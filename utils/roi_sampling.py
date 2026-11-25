@@ -127,6 +127,64 @@ def _fps_batched(cand_xyz, batch_cnt, npoint):
     return torch.cat(out)
 
 
+def _fps_and_pad(points_xyz, mask, num_samples, fallback_centers):
+    """FPS over a candidate ``(B, N)`` mask + padding to a fixed length.
+
+    Shared by the ball ROI and the GT-box ROI, so both use exactly the same
+    deterministic FPS / padding policy.  A sample whose mask is empty falls
+    back to the cloud point nearest to ``fallback_centers``.
+
+    Returns:
+        ``(indices (B, S), points (B, S, 3), counts (B,), padded (B,), mask)``.
+    """
+    batch_size = points_xyz.shape[0]
+    device = points_xyz.device
+    counts = mask.sum(-1)
+
+    # ---- degenerate case: no candidate at all -> nearest cloud point ------
+    empty = counts < 1
+    if bool(empty.any()):
+        near = torch.cdist(points_xyz[empty].float(),
+                           fallback_centers[empty].float())
+        near = near.min(-1).values.argmin(-1)
+        mask = mask.clone()
+        mask[empty] = False
+        mask[empty, near] = True
+        counts = mask.sum(-1)
+
+    # ---- gather the candidate pool and run one batched FPS ----------------
+    bs_idx, pt_idx = mask.nonzero(as_tuple=True)
+    cand_xyz = points_xyz[bs_idx, pt_idx].contiguous()
+    npoint = counts.clamp(max=num_samples).int()
+    sel = _fps_batched(cand_xyz, counts.int(), npoint)
+    sel_pt = pt_idx[sel]
+
+    # ---- pad to a fixed length (only when fewer than num_samples exist) ---
+    indices = torch.zeros((batch_size, num_samples), dtype=torch.long, device=device)
+    padded = torch.zeros(batch_size, dtype=torch.bool, device=device)
+    offset = 0
+    for b in range(batch_size):
+        nb = int(npoint[b])
+        cur = sel_pt[offset:offset + nb]
+        offset += nb
+        if nb == 0:                      # cannot happen after the degenerate fix
+            cur = torch.zeros(1, dtype=torch.long, device=device)
+            nb = 1
+        if nb < num_samples:
+            reps = (num_samples + nb - 1) // nb
+            cur = cur.repeat(reps)[:num_samples]
+            padded[b] = True
+        indices[b] = cur[:num_samples]
+
+    points = points_xyz.gather(
+        1, indices.unsqueeze(-1).expand(batch_size, num_samples, 3))
+
+    if points.shape[1] != num_samples or points.shape[2] != 3:
+        raise RuntimeError(f'unexpected ROI tensor shape {tuple(points.shape)}')
+
+    return indices, points.contiguous(), counts, padded, mask
+
+
 def sample_roi_points_torch(points_xyz, centers, num_samples=512, radius=0.3,
                             expand_factor=1.5, max_radius=2.0):
     """Batched GPU version of the ROI sampling (**FPS**, exactly 512 points).
@@ -196,51 +254,103 @@ def sample_roi_points_torch(points_xyz, centers, num_samples=512, radius=0.3,
         counts = mask.sum(-1)
     radius_used = r.to(dtype)
 
-    # ---- degenerate case: no candidate at all -> nearest cloud point ------
-    empty = counts < 1
-    if bool(empty.any()):
-        near = torch.cdist(points_xyz[empty].float(), centers[empty].float())
-        near = near.min(-1).values.argmin(-1)
-        mask = mask.clone()
-        mask[empty] = False
-        mask[empty, near] = True
-        counts = mask.sum(-1)
-
-    # ---- gather the candidate pool and run one batched FPS ----------------
-    bs_idx, pt_idx = mask.nonzero(as_tuple=True)
-    cand_xyz = points_xyz[bs_idx, pt_idx].contiguous()
-    npoint = counts.clamp(max=num_samples).int()
-    sel = _fps_batched(cand_xyz, counts.int(), npoint)
-    sel_pt = pt_idx[sel]
-
-    # ---- pad to a fixed length (only when fewer than num_samples exist) ---
-    indices = torch.zeros((batch_size, num_samples), dtype=torch.long, device=device)
-    padded = torch.zeros(batch_size, dtype=torch.bool, device=device)
-    offset = 0
-    for b in range(batch_size):
-        nb = int(npoint[b])
-        cur = sel_pt[offset:offset + nb]
-        offset += nb
-        if nb == 0:                      # cannot happen after the degenerate fix
-            cur = torch.zeros(1, dtype=torch.long, device=device)
-            nb = 1
-        if nb < num_samples:
-            reps = (num_samples + nb - 1) // nb
-            cur = cur.repeat(reps)[:num_samples]
-            padded[b] = True
-        indices[b] = cur[:num_samples]
-
-    points = points_xyz.gather(
-        1, indices.unsqueeze(-1).expand(batch_size, num_samples, 3))
-
-    if points.shape[1] != num_samples or points.shape[2] != 3:
-        raise RuntimeError(f'unexpected ROI tensor shape {tuple(points.shape)}')
+    indices, points, counts, padded, mask = _fps_and_pad(
+        points_xyz, mask, num_samples, centers)
 
     return {
         'indices': indices,
-        'points': points.contiguous(),
+        'points': points,
         'num_candidates': counts,
         'radius_used': radius_used,
+        'num_expansions': int(num_expansions),
+        'padded': padded,
+        'mask': mask,
+    }
+
+
+def sample_box_roi_points_torch(points_xyz, centers, sizes, num_samples=256,
+                                margin=1.0, expand_factor=1.5, max_margin=2.0):
+    """GT-box ROI (**oracle upper bound**): box dilated by ``margin`` metres.
+
+    Identical contract to :func:`sample_roi_points_torch` -- exactly
+    ``num_samples`` points per sample, indices into the original cloud,
+    geometric growth of the region when too few candidates fall inside,
+    padding as the last resort -- only the geometry changes: the axis-aligned
+    box ``|x - c| <= s / 2 + margin`` replaces the union of balls.  No model
+    prediction is involved, so the ROI is a pure localisation oracle.
+
+    Args:
+        points_xyz: ``(B, N, 3)`` original cloud.
+        centers: ``(B, K, 3)`` box centres (``K = 1`` in practice).
+        sizes: ``(B, K, 3)`` box extents in metres.
+        num_samples: points to return per sample (256).
+        margin: dilation of every side in metres (1.0).
+        expand_factor / max_margin: geometric growth of the margin when the
+            dilated box holds fewer than ``num_samples`` points.
+
+    Returns:
+        dict with ``indices`` ``(B, S)``, ``points`` ``(B, S, 3)``,
+        ``num_candidates`` ``(B,)``, ``radius_used`` ``(B,)`` (= margin used),
+        ``num_expansions`` int, ``padded`` ``(B,)`` bool, ``mask`` ``(B, N)``.
+    """
+    if not torch.is_tensor(points_xyz) or not torch.is_tensor(centers):
+        raise TypeError('sample_box_roi_points_torch expects torch tensors')
+    if points_xyz.dim() != 3 or points_xyz.shape[-1] != 3:
+        raise ValueError(f'points_xyz must be (B, N, 3), got {tuple(points_xyz.shape)}')
+    if centers.dim() != 3 or centers.shape[-1] != 3:
+        raise ValueError(f'centers must be (B, K, 3), got {tuple(centers.shape)}')
+    if sizes.shape != centers.shape:
+        raise ValueError(f'sizes {tuple(sizes.shape)} must match '
+                         f'centers {tuple(centers.shape)}')
+    if centers.shape[0] != points_xyz.shape[0]:
+        raise ValueError('batch size mismatch between points_xyz and centers')
+    num_samples = int(num_samples)
+    if num_samples <= 0:
+        raise ValueError('num_samples must be positive')
+
+    device = points_xyz.device
+    batch_size = points_xyz.shape[0]
+    dtype = points_xyz.dtype
+
+    half = sizes.float().abs() * 0.5                       # (B, K, 3)
+    m = torch.as_tensor(margin, dtype=torch.float32, device=device).reshape(-1)
+    if m.numel() == 1:
+        m = m.expand(batch_size).clone()
+    if m.numel() != batch_size:
+        raise ValueError(f'{m.numel()} margins cannot be broadcast to a batch of '
+                         f'{batch_size}')
+    m_max = torch.as_tensor(max_margin, dtype=torch.float32,
+                            device=device).reshape(-1)
+    if m_max.numel() == 1:
+        m_max = m_max.expand(batch_size).clone()
+    m_max = torch.maximum(m_max, m)
+
+    def _box_mask(margin_vec):
+        # (B, K, 3) + (B, 1, 1) -> (B, K, 3) -> (B, 1, K, 3) so that it
+        # broadcasts against the (B, N, K, 3) distances
+        ext = (half + margin_vec.view(-1, 1, 1)).unsqueeze(1)
+        return ((points_xyz.float().unsqueeze(2) - centers.float().unsqueeze(1))
+                .abs() <= (ext + 1e-4)).all(-1).any(-1)    # (B, N)
+
+    mask = _box_mask(m)
+    counts = mask.sum(-1)
+    num_expansions = 0
+    while (not bool((counts >= num_samples).all())) and \
+            bool((m < m_max - 1e-9).any()) and num_expansions < 32:
+        m = torch.minimum(m * float(expand_factor), m_max)
+        num_expansions += 1
+        mask = _box_mask(m)
+        counts = mask.sum(-1)
+    margin_used = m.to(dtype)
+
+    indices, points, counts, padded, mask = _fps_and_pad(
+        points_xyz, mask, num_samples, centers)
+
+    return {
+        'indices': indices,
+        'points': points,
+        'num_candidates': counts,
+        'radius_used': margin_used,      # margin (m) actually used
         'num_expansions': int(num_expansions),
         'padded': padded,
         'mask': mask,

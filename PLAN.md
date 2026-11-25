@@ -5,3 +5,4 @@
 5. 训练评测时尽可能多卡多batchsize，至少8个num_workers
 6. 尽可能在原有的代码修改，非必要避免新增代码文件
 7. 不得修改模型评测代码
+8. conda环境为3dgrounding

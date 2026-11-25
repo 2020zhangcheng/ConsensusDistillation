@@ -25,3 +25,10 @@ TORCH_DISTRIBUTED_DEBUG=INFO CUDA_VISIBLE_DEVICES=0,1 python -m torch.distribute
 #               --roi --roi_selector field --roi_points 256 --roi_radius_max 2.0 \
 #               --data_root ./data/ --batch_size 8" \
 #   bash tools/test_scanrefer_single.sh
+#
+# Oracle upper bound (GT box dilated by 1 m instead of the learned ROI; the
+# annotation only replaces the ROI geometry, the rest of the pipeline is
+# unchanged):
+#   EXTRA_ARGS="--roi --roi_selector gt_box --roi_gt_margin 1.0 --roi_points 256 \
+#               --data_root ./data/ --batch_size 16" \
+#   bash tools/test_scanrefer_single.sh

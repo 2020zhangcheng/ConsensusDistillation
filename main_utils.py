@@ -118,10 +118,46 @@ def parse_option():
     #                visualisation only)
     # fuse_mul / fuse_min / fuse_gate : field fused with the entropy-gradient
     #                ranking (product / AND-gate / soft gate)
+    # gt_box       : GT target box dilated by --roi_gt_margin (oracle upper
+    #                bound, uses the annotation instead of a learned prior)
+    # distractor   : same geometry but built on a same-class distractor box
+    #                (Multiple samples), GT box as the fallback (Unique ones)
+    # random_box   : same box size, centre = a random cloud point that does not
+    #                overlap the GT+margin region (unrelated-region control)
     parser.add_argument('--roi_selector', type=str, default='field',
                         choices=['field', 'entropy_ball', 'entropy',
-                                 'fuse_mul', 'fuse_min', 'fuse_gate'],
+                                 'fuse_mul', 'fuse_min', 'fuse_gate', 'gt_box',
+                                 'distractor', 'random_box'],
                         help='ROI ranking rule (baseline = do not pass --roi)')
+    parser.add_argument('--roi_gt_margin', type=float, default=1.0,
+                        help='dilation (m) of every side of the GT box for '
+                             '--roi_selector gt_box')
+    parser.add_argument('--roi_random_seed', type=int, default=0,
+                        help='seed of the random centre for --roi_selector '
+                             'random_box (use a different value per run)')
+    # ---- gate signals: "should the ROI be added for this sample?" ----------
+    # computed from the ROI-free prediction; 'all' records every signal so the
+    # gate/threshold can be fitted offline
+    parser.add_argument('--roi_gate_signal', type=str, default='',
+                        choices=['', 'all', 'pair', 'entropy', 'maxprob',
+                                 'margin', 'agreement', 'gradnorm', 'conc',
+                                 'mass', 'nsame'],
+                        help='confidence signal used to gate the ROI '
+                             '("all" = record every signal, no gating; '
+                             '"pair" = conc + nsame only)')
+    # ---- online gating: per-sample decision from the ROI-free prediction ---
+    parser.add_argument('--roi_gate_rule', type=str, default='',
+                        choices=['', 'and', 'either', 'score'],
+                        help='online gate rule: "and"/"either" combine the '
+                             'spread (conc) and competitor (nsame) criteria, '
+                             '"score" uses the normalized composite score')
+    parser.add_argument('--roi_gate_conc_thr', type=float, default=0.612,
+                        help='conc threshold; conc <= thr means "spread out"')
+    parser.add_argument('--roi_gate_nsame_thr', type=float, default=1.0,
+                        help='nsame threshold; nsame >= thr means "many '
+                             'same-class competitors"')
+    parser.add_argument('--roi_gate_score_thr', type=float, default=0.5,
+                        help='composite score threshold for rule "score"')
     parser.add_argument('--roi_k_min', type=int, default=4,
                         help='minimum number of reliable seeds kept')
     parser.add_argument('--roi_nms_radius', type=float, default=0.5,

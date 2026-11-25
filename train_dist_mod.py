@@ -179,6 +179,13 @@ class TrainTester(BaseTrainTester):
         # print(f'voxels_shape: {voxel_batch["voxels"].shape}')  # ([Nv, Mv, 6]) xyz + colour
         # print(f'points_shape: {voxel_batch["points"].shape}')  # ([Np, 7]) B + xyz + colour
         # print(f'voxels_coords_shape: {voxel_batch["voxel_coords"].shape}')
+        # same-class distractor boxes: -1 padding is masked out
+        _dis_ids = batch_data['distractor_ids'].long()
+        _dis_valid = _dis_ids >= 0
+        _dis_boxes = torch.gather(
+            batch_data['all_bboxes'].float(), 1,
+            _dis_ids.clamp(min=0).unsqueeze(-1).expand(-1, -1, 6))
+        _dis_boxes = _dis_boxes * _dis_valid.unsqueeze(-1).float()
         return {
             # 'point_clouds': batch_data['point_clouds'].float(), # ([B, 50000, 6]) xyz + colour
             'voxels': voxel_batch['voxels'], # ([B, Nv, Mv, 6]) xyz + colour
