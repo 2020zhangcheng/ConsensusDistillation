@@ -107,29 +107,6 @@ class TrainTester(BaseTrainTester):
         else:
             num_class = 19
 
-        # entropy-gradient guided ROI fusion (off by default -> original model)
-        roi_cfg = None
-        if getattr(args, 'roi', False):
-            roi_cfg = {
-                'enabled': True,
-                'num_points': args.roi_points,
-                'topk': args.roi_topk,
-                'radius': args.roi_radius,
-                'max_radius': args.roi_max_radius,
-                'tau': args.roi_tau,
-                'selector': args.roi_selector,
-                'k_min': args.roi_k_min,
-                'nms_radius': args.roi_nms_radius,
-                'mass_frac': args.roi_mass_frac,
-                'score_ratio': args.roi_score_ratio,
-                'radius_q': args.roi_radius_q,
-                'radius_margin': args.roi_radius_margin,
-                'radius_min': args.roi_radius_min,
-                'radius_max': args.roi_radius_max,
-                'topm': args.roi_topm,
-                'fuse_alpha': args.roi_fuse_alpha,
-            }
-
         ModelClass = eval(args.model)
         model = ModelClass(
             self.model_cfg,
@@ -144,7 +121,6 @@ class TrainTester(BaseTrainTester):
             pointnet_ckpt=args.pp_checkpoint,
             data_path = args.data_root,
             self_attend=args.self_attend,
-            roi=roi_cfg
         )
         params = sum(p.numel() for p in model.parameters()) / 1e6
         print(f'Total parameters: {params:.2f}M')
