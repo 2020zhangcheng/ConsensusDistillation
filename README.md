@@ -1,6 +1,6 @@
 # ConsensusDistillation: Symmetry-Equivariant Multi-View Consensus for 3D Visual Grounding
 
-Built upon single-stage [PV-Ground](https://github.com/AaNnWwTt/PV-Ground), this repository implements symmetry-equivariant multi-view consensus distillation (`L_mask + L_lang + L_box`) for **ScanRefer** and **NR3D** with zero extra inference overhead.
+Built upon single-stage [PV-Ground](https://github.com/AaNnWwTt/PV-Ground), this repository implements symmetry-equivariant multi-view 3D box consensus distillation (`L_box`) for **ScanRefer** and **NR3D** with zero extra inference overhead.
 
 ---
 
@@ -62,23 +62,21 @@ data/
 
 ## 3. Training
 
-- **ScanRefer** (dual-view symmetry-equivariant `mask_lang` consensus fine-tuning):
+- **ScanRefer** (dual-view symmetry-equivariant `box_only` consensus fine-tuning):
 ```bash
-CUDA_VISIBLE_DEVICES=0 EXP=PVGround_masklangbox_6ep \
+CUDA_VISIBLE_DEVICES=0 EXP=PVGround_boxonly_6ep \
 INIT_CKPT=./data/PV-Ground_ScanRefer_single.pth \
 BATCH_SIZE=8 MAX_EPOCH=6 VAL_FREQ=1 SAVE_FREQ=1 \
-DUAL_VIEW=1 CONS_TYPE=mask_lang LANG_TARGET_ONLY=1 \
-W_MASK_CONS=0.3 W_LANG_CONS=0.25 W_BOX_CONS=0.5 \
+DUAL_VIEW=1 CONS_TYPE=box_only W_BOX_CONS=0.5 CAND_SCORE_TEMP=0.2 \
 bash tools/train_scanrefer_single.sh
 ```
 
 - **NR3D**:
 ```bash
-CUDA_VISIBLE_DEVICES=0 EXP=PVGround_nr3d_masklangbox_6ep \
+CUDA_VISIBLE_DEVICES=0 EXP=PVGround_nr3d_boxonly_6ep \
 INIT_CKPT=./data/PV-Ground_NR3D_single.pth \
 BATCH_SIZE=8 MAX_EPOCH=6 \
-DUAL_VIEW=1 LANG_TARGET_ONLY=1 \
-W_MASK_CONS=0.3 W_LANG_CONS=0.25 W_BOX_CONS=0.5 \
+DUAL_VIEW=1 W_BOX_CONS=0.5 CAND_SCORE_TEMP=0.2 \
 bash tools/train_nr3d.sh
 ```
 

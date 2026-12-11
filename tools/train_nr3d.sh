@@ -34,13 +34,8 @@ NEG_THR=${NEG_THR:-0.25}
 CONS_WARMUP_FRAC=${CONS_WARMUP_FRAC:-0.15}
 EMA_DECAY=${EMA_DECAY:-0.998}
 EMA_GATE_IOU=${EMA_GATE_IOU:-0.5}
-EMA_MIN_CANDS=${EMA_MIN_CANDS:-4}
-W_MASK_CONS=${W_MASK_CONS:-0.3}
-W_LANG_CONS=${W_LANG_CONS:-0.25}
 W_BOX_CONS=${W_BOX_CONS:-0.5}
-BOX_CONS_TOPK=${BOX_CONS_TOPK:-4}
-LANG_TARGET_ONLY=${LANG_TARGET_ONLY:-1}
-CAND_SCORE_TEMP=${CAND_SCORE_TEMP:-0.1}
+CAND_SCORE_TEMP=${CAND_SCORE_TEMP:-0.2}
 
 CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0}
 export CUDA_VISIBLE_DEVICES
@@ -57,14 +52,11 @@ aug_args=(--scale_jitter "$SCALE_JITTER")
 dual_args=()
 if [ "$DUAL_VIEW" = "1" ]; then
     dual_args=(--dual_view --consistency_weight "$CONSISTENCY_WEIGHT"
-               --cons_type mask_lang --pos_thr "$POS_THR" --neg_thr "$NEG_THR"
+               --cons_type box_only --pos_thr "$POS_THR" --neg_thr "$NEG_THR"
                --cons_warmup_frac "$CONS_WARMUP_FRAC"
                --ema_decay "$EMA_DECAY" --ema_gate_iou "$EMA_GATE_IOU"
-               --ema_min_cands "$EMA_MIN_CANDS"
-               --w_mask_cons "$W_MASK_CONS" --w_lang_cons "$W_LANG_CONS"
-               --w_box_cons "$W_BOX_CONS" --box_cons_topk "$BOX_CONS_TOPK"
+               --w_box_cons "$W_BOX_CONS"
                --cand_score_temp "$CAND_SCORE_TEMP")
-    [ "$LANG_TARGET_ONLY" = "1" ] && dual_args+=(--lang_target_only)
 fi
 
 resume_args=()

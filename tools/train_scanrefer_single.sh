@@ -27,7 +27,7 @@
 #   INIT_CKPT (./data/ckpt_epoch_last.pth), LR (1e-5), LR_BACKBONE (2e-5),
 #   LR_TEXT (1e-6), LR_DECAY_EPOCHS ("4 10"), LR_DECAY_RATE (0.1),
 #   MIRROR_PROB (1.0), VIEW_SYN_PROB (1.0), DUAL_VIEW (0),
-#   CONSISTENCY_WEIGHT (0.5), MASTER_PORT (4444),
+#   CONSISTENCY_WEIGHT (1.0), MASTER_PORT (4444),
 #   MAX_RESTARTS (20), RESTART_DELAY (30), NCCL_TIMEOUT (600).
 
 set -u
@@ -58,38 +58,25 @@ LR_DECAY_RATE=${LR_DECAY_RATE:-0.1}
 # jitter when nothing can be replaced). Set to 0 to turn an augmentation off.
 MIRROR_PROB=${MIRROR_PROB:-1.0}
 VIEW_SYN_PROB=${VIEW_SYN_PROB:-1.0}
-# Bucket A/C relation paraphrases. 0 = off (v2 keeps it off even if it restarts).
+# Bucket A/C relation paraphrases. 0 = off.
 REL_SYNONYM_PROB=${REL_SYNONYM_PROB:-0}
 # Safe data augmentation upgrades (opt-in; defaults keep legacy behavior).
 BUCKET_B_D4_REFLECT=${BUCKET_B_D4_REFLECT:-0}
 BUCKET_C_EXACT_D4=${BUCKET_C_EXACT_D4:-0}
 SCALE_JITTER=${SCALE_JITTER:-0.02}
 COLOR_AUG_V2=${COLOR_AUG_V2:-0}
-# Dual-view consistency: 1 = every step sees the clean and the augmented view of
-# the same samples and pulls their object-level distributions together.
+# Dual-view box_only consensus: 1 = every step sees the clean and symmetric view
+# and distills EMA equivariant 3D box consensus on matched target query q0.
 DUAL_VIEW=${DUAL_VIEW:-0}
-CONSISTENCY_WEIGHT=${CONSISTENCY_WEIGHT:-0.5}
-# margin = IoU-grouped target margin (default); kl = previous distribution KL;
-# ema_distill = EMA-teacher sharpened candidate-object forward KL;
-# sem_inv = EMA symmetry-invariant InfoNCE on last_proj_queries;
-# mask_lang = EMA target superpoint mask + 7-slot phrase KL consensus
-CONS_TYPE=${CONS_TYPE:-margin}
+CONSISTENCY_WEIGHT=${CONSISTENCY_WEIGHT:-1.0}
+CONS_TYPE=${CONS_TYPE:-box_only}
 POS_THR=${POS_THR:-0.5}
 NEG_THR=${NEG_THR:-0.25}
-NEG_AGG=${NEG_AGG:-query}
-CONS_TAU=${CONS_TAU:-0.5}
-CONS_TEMP=${CONS_TEMP:-1.0}
-CONS_WARMUP_FRAC=${CONS_WARMUP_FRAC:-0.2}
-EMA_DECAY=${EMA_DECAY:-0.996}
-EMA_TEACHER_TEMP=${EMA_TEACHER_TEMP:-0.8}
+CONS_WARMUP_FRAC=${CONS_WARMUP_FRAC:-0.15}
+EMA_DECAY=${EMA_DECAY:-0.998}
 EMA_GATE_IOU=${EMA_GATE_IOU:-0.5}
-EMA_MIN_CANDS=${EMA_MIN_CANDS:-4}
-W_MASK_CONS=${W_MASK_CONS:-0.5}
-W_LANG_CONS=${W_LANG_CONS:-0.25}
-W_BOX_CONS=${W_BOX_CONS:-0.0}
-BOX_CONS_TOPK=${BOX_CONS_TOPK:-4}
-LANG_TARGET_ONLY=${LANG_TARGET_ONLY:-0}
-CAND_SCORE_TEMP=${CAND_SCORE_TEMP:-0.1}
+W_BOX_CONS=${W_BOX_CONS:-0.5}
+CAND_SCORE_TEMP=${CAND_SCORE_TEMP:-0.2}
 MAX_RESTARTS=${MAX_RESTARTS:-20}
 RESTART_DELAY=${RESTART_DELAY:-30}
 BASE_PORT=${MASTER_PORT:-4444}
@@ -136,7 +123,7 @@ latest_ckpt() {
 
 mkdir -p ./logs
 log "devices=$CUDA_VISIBLE_DEVICES nproc=$NPROC batch/GPU=$BATCH_SIZE save_freq=$SAVE_FREQ val_freq=$VAL_FREQ max_epoch=$MAX_EPOCH"
-log "exp=$EXP init_ckpt=${INIT_CKPT:-<none>} lr=$LR/$LR_BACKBONE/$LR_TEXT decay@[$LR_DECAY_EPOCHS] mirror_prob=$MIRROR_PROB view_syn_prob=$VIEW_SYN_PROB rel_syn_prob=$REL_SYNONYM_PROB b_d4=$BUCKET_B_D4_REFLECT c_d4=$BUCKET_C_EXACT_D4 scale_jit=$SCALE_JITTER color_v2=$COLOR_AUG_V2 dual_view=$DUAL_VIEW(lambda=$CONSISTENCY_WEIGHT cons=$CONS_TYPE/$NEG_AGG)"
+log "exp=$EXP init_ckpt=${INIT_CKPT:-<none>} lr=$LR/$LR_BACKBONE/$LR_TEXT decay@[$LR_DECAY_EPOCHS] mirror_prob=$MIRROR_PROB view_syn_prob=$VIEW_SYN_PROB rel_syn_prob=$REL_SYNONYM_PROB b_d4=$BUCKET_B_D4_REFLECT c_d4=$BUCKET_C_EXACT_D4 scale_jit=$SCALE_JITTER color_v2=$COLOR_AUG_V2 dual_view=$DUAL_VIEW(lambda=$CONSISTENCY_WEIGHT cons=$CONS_TYPE)"
 aug_args=(--scale_jitter "$SCALE_JITTER")
 if [ "$BUCKET_B_D4_REFLECT" = "1" ]; then
     aug_args+=(--bucket_b_d4_reflect)
@@ -151,17 +138,12 @@ dual_args=()
 if [ "$DUAL_VIEW" = "1" ]; then
     dual_args=(--dual_view --consistency_weight "$CONSISTENCY_WEIGHT"
                --cons_type "$CONS_TYPE"
-               --pos_thr "$POS_THR" --neg_thr "$NEG_THR" --neg_agg "$NEG_AGG"
-               --cons_tau "$CONS_TAU" --cons_temp "$CONS_TEMP"
+               --pos_thr "$POS_THR" --neg_thr "$NEG_THR"
                --cons_warmup_frac "$CONS_WARMUP_FRAC"
-               --ema_decay "$EMA_DECAY" --ema_teacher_temp "$EMA_TEACHER_TEMP"
-               --ema_gate_iou "$EMA_GATE_IOU" --ema_min_cands "$EMA_MIN_CANDS"
-               --w_mask_cons "$W_MASK_CONS" --w_lang_cons "$W_LANG_CONS"
-               --w_box_cons "$W_BOX_CONS" --box_cons_topk "$BOX_CONS_TOPK"
+               --ema_decay "$EMA_DECAY"
+               --ema_gate_iou "$EMA_GATE_IOU"
+               --w_box_cons "$W_BOX_CONS"
                --cand_score_temp "$CAND_SCORE_TEMP")
-    if [ "$LANG_TARGET_ONLY" = "1" ]; then
-        dual_args+=(--lang_target_only)
-    fi
 fi
 
 stop=0

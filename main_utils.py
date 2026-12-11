@@ -29,9 +29,9 @@ from torch.nn.parallel import DistributedDataParallel
 
 from models import HungarianMatcher, SetCriterion, compute_hungarian_loss
 from models.losses.dualview import (
-    build_mask_lang_consensus,
-    extract_mask_lang_view,
-    mask_lang_consensus_loss,
+    box_only_consensus_loss,
+    build_box_only_consensus,
+    extract_box_only_view,
 )
 from utils import get_scheduler, setup_logger
 
@@ -82,32 +82,22 @@ def parse_option():
     parser.add_argument('--scale_jitter', type=float, default=0.02)
     parser.add_argument('--color_aug_v2', action='store_true')
 
-    # Dual-view mask_lang consensus
+    # Dual-view box_only consensus
     parser.add_argument('--dual_view', action='store_true')
     parser.add_argument('--consistency_weight', type=float, default=0.5)
-    parser.add_argument('--cons_type', default='mask_lang',
-                        choices=['mask_lang'])
-    parser.add_argument('--w_mask_cons', type=float, default=0.5,
-                        help='weight for target superpoint mask consensus')
-    parser.add_argument('--w_lang_cons', type=float, default=0.25,
-                        help='weight for 7-slot language KL consensus')
-    parser.add_argument('--cand_score_temp', type=float, default=0.1,
-                        help='temperature on signed candidate scores for posterior alpha')
-    parser.add_argument('--lang_target_only', action='store_true',
-                        help='restrict L_lang 7-slot KL to target slot 0')
-    parser.add_argument('--w_box_cons', type=float, default=0.0,
-                        help='weight for Top-K 3D box equivariant consensus')
-    parser.add_argument('--box_cons_topk', type=int, default=4,
-                        help='number of target-cluster queries refined by L_box')
+    parser.add_argument('--cons_type', default='box_only',
+                        choices=['box_only'])
+    parser.add_argument('--cand_score_temp', type=float, default=0.2,
+                        help='temperature on margin difference for view weight alpha')
+    parser.add_argument('--w_box_cons', type=float, default=0.5,
+                        help='weight for 3D box equivariant consensus')
     parser.add_argument('--pos_thr', type=float, default=0.5, help='IoU threshold for target query match')
-    parser.add_argument('--neg_thr', type=float, default=0.25, help='IoU threshold for distractor/cluster match')
+    parser.add_argument('--neg_thr', type=float, default=0.25, help='IoU threshold below which queries are outside target')
     parser.add_argument('--cons_warmup_frac', type=float, default=0.2)
     parser.add_argument('--ema_decay', type=float, default=0.996,
                         help='EMA momentum for teacher model')
     parser.add_argument('--ema_gate_iou', type=float, default=0.5,
                         help='min teacher top-1 IoU with GT to distill a sample (<=0 disables)')
-    parser.add_argument('--ema_min_cands', type=int, default=4,
-                        help='minimum candidate objects per sample')
     parser.add_argument('--num_workers', type=int, default=8)
 
     # Training
@@ -657,8 +647,7 @@ class BaseTrainTester:
                 p.requires_grad_(False)
             self.logger.info(
                 f'EMA teacher initialized (decay={getattr(args, "ema_decay", 0.996)}, '
-                f'gate_iou={getattr(args, "ema_gate_iou", 0.5)}, '
-                f'min_cands={getattr(args, "ema_min_cands", 4)})'
+                f'gate_iou={getattr(args, "ema_gate_iou", 0.5)})'
             )
 
         for epoch in range(args.start_epoch, args.max_epoch + 1):
@@ -814,7 +803,7 @@ class BaseTrainTester:
         consistency_weight = float(getattr(args, 'consistency_weight', 0.5))
         if dual:
             ema_d = float(getattr(args, 'ema_decay', 0.996))
-            cand_t = float(getattr(args, 'cand_score_temp', 0.1))
+            cand_t = float(getattr(args, 'cand_score_temp', 0.2))
             if not (0.0 <= ema_d < 1.0):
                 raise ValueError('--ema_decay must be in [0, 1)')
             if not (math.isfinite(cand_t) and cand_t > 0):
@@ -849,13 +838,11 @@ class BaseTrainTester:
                 tea_pos_thr = float(getattr(args, 'pos_thr', 0.5))
                 tea_neg_thr = float(getattr(args, 'neg_thr', 0.25))
                 tea_gate_iou = float(getattr(args, 'ema_gate_iou', 0.5))
-                tea_min_cands = int(getattr(args, 'ema_min_cands', 4))
                 tea_keys = (
                     'center_label', 'size_gts', 'box_label_mask',
                     'positive_map', 'modify_positive_map',
                     'pron_positive_map', 'rel_positive_map',
-                    'other_entity_map', 'all_bboxes', 'all_bbox_label_mask',
-                    'distractor_ids', 'target_id', 'dual_sym_op',
+                    'other_entity_map', 'dual_sym_op',
                 )
                 with torch.no_grad():
                     ema_in0 = self._get_inputs(halves[0])
@@ -890,13 +877,11 @@ class BaseTrainTester:
                         tea_pts['last_match_indices'] = set_criterion.matcher(out_v, tgt_v)
 
                     _attach_tea_matcher(tea_pts0, halves[0])
-                    ml_v0 = extract_mask_lang_view(
+                    bv0 = extract_box_only_view(
                         tea_pts0,
-                        min_candidates=tea_min_cands,
-                        target_iou_thresh=tea_pos_thr,
-                        iou_thresh=tea_neg_thr,
-                        detach_visual=True,
-                        box_cons_topk=int(getattr(args, 'box_cons_topk', 4)),
+                        neg_iou_thresh=tea_neg_thr,
+                        pos_thr=tea_pos_thr,
+                        is_teacher=True,
                     )
                     del tea_pts0
 
@@ -907,26 +892,24 @@ class BaseTrainTester:
                         if k in halves[1]:
                             tea_pts1[k] = halves[1][k]
                     _attach_tea_matcher(tea_pts1, halves[1])
-                    ml_v1 = extract_mask_lang_view(
+                    bv1 = extract_box_only_view(
                         tea_pts1,
-                        cand_obj_ids=ml_v0['cand_ids'],
-                        target_iou_thresh=tea_pos_thr,
-                        iou_thresh=tea_neg_thr,
-                        detach_visual=True,
-                        box_cons_topk=int(getattr(args, 'box_cons_topk', 4)),
+                        neg_iou_thresh=tea_neg_thr,
+                        pos_thr=tea_pos_thr,
+                        is_teacher=True,
                     )
                     del tea_pts1
 
-                    usable_both = ml_v0['usable'] & ml_v1['usable']
+                    usable_both = bv0['usable'] & bv1['usable']
                     dsets_t = halves[0].get('anno_dataset')
                     if isinstance(dsets_t, (list, tuple)):
                         keep_t = torch.tensor(
                             [d != 'scannet' for d in dsets_t],
-                            device=ml_v0['cand_ids'].device, dtype=torch.bool)
+                            device=usable_both.device, dtype=torch.bool)
                         usable_both = usable_both & keep_t
-                    ema_ref = build_mask_lang_consensus(
-                        ml_v0, ml_v1, usable_both,
-                        cand_score_temp=float(getattr(args, 'cand_score_temp', 0.1)),
+                    ema_ref = build_box_only_consensus(
+                        bv0, bv1, usable_both,
+                        margin_temp=cand_t,
                         gate_iou=tea_gate_iou,
                     )
             end_points = None
@@ -949,82 +932,55 @@ class BaseTrainTester:
                                 [d != 'scannet' for d in dsets],
                                 device=dev, dtype=torch.bool)
 
-                        stu_ml = extract_mask_lang_view(
+                        n_views_f = float(len(micro_batches))
+                        stu_b = extract_box_only_view(
                             view_points,
-                            cand_obj_ids=ema_ref['cand_ids'],
-                            target_iou_thresh=getattr(args, 'pos_thr', 0.5),
-                            iou_thresh=getattr(args, 'neg_thr', 0.25),
-                            detach_visual=False,
-                            box_cons_topk=int(getattr(args, 'box_cons_topk', 4)),
+                            neg_iou_thresh=getattr(args, 'neg_thr', 0.25),
+                            pos_thr=getattr(args, 'pos_thr', 0.5),
+                            is_teacher=False,
                         )
-                        stu_usable = stu_ml['usable']
+                        stu_usable = stu_b['usable']
                         if keep_sample is not None:
                             stu_usable = stu_usable & keep_sample
-                        v_mask = stu_usable & ema_ref['hit_mask']
-                        v_lang = stu_usable & ema_ref['hit_lang']
                         v_box = stu_usable & ema_ref['hit_box']
-                        cons, l_mask, l_lang, l_box = mask_lang_consensus_loss(
-                            stu_ml, ema_ref, v_mask, v_lang,
-                            valid_box=v_box,
-                            view_idx=views[step],
-                            w_mask=float(getattr(args, 'w_mask_cons', 0.5)),
-                            w_lang=float(getattr(args, 'w_lang_cons', 0.25)),
-                            w_box=float(getattr(args, 'w_box_cons', 0.0)),
-                            lang_target_only=bool(getattr(args, 'lang_target_only', False)),
+                        l_box = box_only_consensus_loss(
+                            stu_b, ema_ref, v_box, view_idx=views[step],
                         )
-                        n_views_f = float(len(micro_batches))
-                        stat_dict['cons_loss_mask'] = stat_dict.get(
-                            'cons_loss_mask', 0) + l_mask / n_views_f
-                        stat_dict['cons_loss_lang'] = stat_dict.get(
-                            'cons_loss_lang', 0) + l_lang / n_views_f
+                        w_box = float(getattr(args, 'w_box_cons', 0.5))
+                        cons = w_box * l_box
                         stat_dict['cons_loss_box'] = stat_dict.get(
-                            'cons_loss_box', 0) + l_box / n_views_f
+                            'cons_loss_box', 0) + l_box.detach() / n_views_f
                         if step == 1:
-                            v_any = v_mask | v_lang | v_box
-                            w_any = v_any.to(stu_ml['slot_probs'].dtype)
-                            denom = w_any.sum().clamp(min=1.0)
-                            n_cands = ema_ref['cand_mask'].sum(dim=-1).to(
-                                stu_ml['slot_probs'].dtype)
-                            base_denom = ema_ref['usable_base'].float().sum().clamp(
-                                min=1.0)
+                            base_mask = ema_ref['usable_base'].float()
+                            base_denom = base_mask.sum().clamp(min=1.0)
                             stat_dict['cons_valid'] = stat_dict.get(
-                                'cons_valid', 0) + v_any.float().mean()
+                                'cons_valid', 0) + v_box.float().mean()
                             stat_dict['cons_valid_n_mean'] = stat_dict.get(
-                                'cons_valid_n_mean', 0) + v_any.float().sum()
-                            stat_dict['cons_hit_mask'] = stat_dict.get(
-                                'cons_hit_mask', 0) + (
-                                    (ema_ref['hit_mask'] & ema_ref['usable_base']).float().sum()
-                                    / base_denom)
-                            stat_dict['cons_hit_lang'] = stat_dict.get(
-                                'cons_hit_lang', 0) + (
-                                    (ema_ref['hit_lang'] & ema_ref['usable_base']).float().sum()
-                                    / base_denom)
+                                'cons_valid_n_mean', 0) + v_box.float().sum()
                             stat_dict['cons_hit_box'] = stat_dict.get(
                                 'cons_hit_box', 0) + (
                                     (ema_ref['hit_box'] & ema_ref['usable_base']).float().sum()
                                     / base_denom)
                             stat_dict['cons_box_iou'] = stat_dict.get(
                                 'cons_box_iou', 0) + (
-                                    (ema_ref['cons_box_iou'] * ema_ref['usable_base'].float()).sum()
+                                    (ema_ref['cons_box_iou'] * base_mask).sum()
                                     / base_denom)
-                            stat_dict['cons_rescue_pos'] = stat_dict.get(
-                                'cons_rescue_pos', 0) + (
-                                    ema_ref['rescued_pos'].float().sum()
+                            stat_dict['cons_rescue'] = stat_dict.get(
+                                'cons_rescue', 0) + (
+                                    ema_ref['rescued'].float().sum()
                                     / base_denom)
-                            stat_dict['cons_rescue_sem'] = stat_dict.get(
-                                'cons_rescue_sem', 0) + (
-                                    ema_ref['rescued_sem'].float().sum()
+                            stat_dict['cons_alpha'] = stat_dict.get(
+                                'cons_alpha', 0) + (
+                                    (ema_ref['alpha'] * base_mask).sum()
                                     / base_denom)
-                            stat_dict['cons_alpha_pos'] = stat_dict.get(
-                                'cons_alpha_pos', 0) + (
-                                    (ema_ref['alpha_pos'] * ema_ref['usable_base'].float()).sum()
+                            stat_dict['cons_margin0'] = stat_dict.get(
+                                'cons_margin0', 0) + (
+                                    (ema_ref['margin0'] * base_mask).sum()
                                     / base_denom)
-                            stat_dict['cons_alpha_sem'] = stat_dict.get(
-                                'cons_alpha_sem', 0) + (
-                                    (ema_ref['alpha_sem'] * ema_ref['usable_base'].float()).sum()
+                            stat_dict['cons_margin1'] = stat_dict.get(
+                                'cons_margin1', 0) + (
+                                    (ema_ref['margin1'] * base_mask).sum()
                                     / base_denom)
-                            stat_dict['cons_cand_n'] = stat_dict.get(
-                                'cons_cand_n', 0) + (n_cands * w_any).sum() / denom
 
                         stat_dict['loss_consistency'] = stat_dict.get(
                             'loss_consistency', 0) + cons.detach() / n_views_f
