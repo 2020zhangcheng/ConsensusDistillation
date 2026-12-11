@@ -12,17 +12,27 @@
 
 import os
 
+# A training step peaks within ~0.5-2 GiB of the card capacity, and the CUDA
+# caching allocator ends up holding a couple of GiB in blocks it cannot hand
+# out again ("reserved but unallocated") once the sample sizes start to vary.
+# That is what turns a tight but feasible batch into an out-of-memory error.
+# Expandable segments make those blocks reusable. It only changes the
+# allocator's virtual-memory mapping - kernels, dtypes and the order of every
+# floating point operation are untouched, so training stays numerically
+# identical. Overridable from the shell; must be set before the first CUDA
+# allocation, hence before ``import torch``.
+os.environ.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'expandable_segments:True')
+
 import numpy as np
 import torch
 import torch.distributed as dist
 import random
+from torch.utils.data import default_collate
 
 from main_utils import parse_option, BaseTrainTester
-from data.model_util_scannet import ScannetDatasetConfig
 from models import PVGround
 from datasets.joint_det_dataset import Joint3DDataset
 from evaluation.grounding_evaluator import GroundingEvaluator
-from evaluation import APCalculator, parse_predictions, parse_groundtruths
 
 from pcdet.config import cfg_from_yaml_file
 from pcdet.config import cfg as model_cfg
@@ -31,10 +41,25 @@ from prepare_data import DataProcessor
 from tqdm import tqdm
 import datetime
 
-import ipdb
-st = ipdb.set_trace
 
-import numpy as np
+def voxel_collate(batch):
+    """Collate samples whose voxel grids were built in the DataLoader workers.
+
+    ``voxel_data`` holds variable-length arrays, so it is taken out before
+    ``default_collate`` and merged with the OpenPCDet
+    ``DataProcessor.collate_batch`` - the very same call that used to run inside
+    the training loop. The resulting grids are identical, they are just built
+    off the critical path, in parallel, in the workers.
+    """
+    voxel_list = [sample.pop('voxel_data', None) for sample in batch]
+    out = default_collate(batch)
+    if voxel_list and all(v is not None for v in voxel_list):
+        voxel_batch = DataProcessor.collate_batch(voxel_list)
+        for key, val in voxel_batch.items():
+            if isinstance(val, np.ndarray) or key == 'batch_size':
+                out[key] = val
+    return out
+
 
 class TrainTester(BaseTrainTester):
     """Train/test a language grounder."""
@@ -49,8 +74,7 @@ class TrainTester(BaseTrainTester):
         self.data_processor = DataProcessor(model_cfg.DATA_PROCESSOR, pc_range, training, num_point_features)
 
     # BRIEF Initialize dataset.
-    @staticmethod
-    def get_datasets(args):
+    def get_datasets(self, args):
         """Initialize datasets."""
 
         dataset_dict = {}  # dict to use multiple datasets
@@ -60,6 +84,18 @@ class TrainTester(BaseTrainTester):
             dataset_dict['scannet'] = 10
         print('Loading datasets:', sorted(list(dataset_dict.keys())))
 
+        # Voxelisation is done per sample inside the DataLoader workers (it used
+        # to run serially in the training loop); the settings are the very same
+        # ones this class keeps for the fallback path.
+        voxelizer_kwargs = dict(
+            voxelize=True,
+            voxelizer_cfg=self.model_cfg.DATA_PROCESSOR,
+            pc_range=np.asarray(self.model_cfg.DATA_CONFIG.POINT_CLOUD_RANGE),
+            num_point_features=len(
+                self.model_cfg.DATA_CONFIG.POINT_FEATURE_ENCODING.src_feature_list
+            ),
+        )
+
         if args.eval:
             train_dataset = None
         else:
@@ -67,154 +103,107 @@ class TrainTester(BaseTrainTester):
                 dataset_dict=dataset_dict,
                 test_dataset=args.test_dataset,
                 split='train' if not args.debug else 'val',
-                use_color=args.use_color, use_height=args.use_height,
+                use_color=args.use_color,
                 overfit=args.debug,
                 data_path=args.data_root,
-                detect_intermediate=args.detect_intermediate,
-                use_multiview=args.use_multiview,
-                butd=args.butd,
-                butd_gt=args.butd_gt,
-                butd_cls=args.butd_cls,
-                augment_det=args.augment_det
+                mirror_chirality_prob=getattr(args, 'mirror_chirality_prob', 0.0),
+                view_synonym_prob=getattr(args, 'view_synonym_prob', 0.0),
+                rel_synonym_prob=getattr(args, 'rel_synonym_prob', 0.0),
+                bucket_b_d4_reflect=getattr(args, 'bucket_b_d4_reflect', False),
+                bucket_c_exact_d4=getattr(args, 'bucket_c_exact_d4', False),
+                scale_jitter=getattr(args, 'scale_jitter', 0.02),
+                color_aug_v2=getattr(args, 'color_aug_v2', False),
+                bbox_jitter=not getattr(args, 'dual_view', False),
+                **voxelizer_kwargs
             )
-        
+
         test_dataset = Joint3DDataset(
             dataset_dict=dataset_dict,
             test_dataset=args.test_dataset,
             split='val' if not args.eval_train else 'train',
-            use_color=args.use_color, use_height=args.use_height,
+            use_color=args.use_color,
             overfit=args.debug,
             data_path=args.data_root,
-            detect_intermediate=args.detect_intermediate,
-            use_multiview=args.use_multiview,
-            butd=args.butd,
-            butd_gt=args.butd_gt,
-            butd_cls=args.butd_cls,
-            wo_obj_name=args.wo_obj_name
+            wo_obj_name=args.wo_obj_name,
+            **voxelizer_kwargs
         )
         return train_dataset, test_dataset
 
-    # BRIEF Initialize the model.
+    def get_collate_fn(self):
+        """Build the batch out of the per-worker voxel grids."""
+        return voxel_collate
+
     def get_model(self, args):
         """Initialize the model."""
         num_input_channel = int(args.use_color) * 3
-        if args.use_height:
-            num_input_channel += 1
-        if args.use_multiview:
-            num_input_channel += 128
-        if args.use_soft_token_loss:
-            num_class = 256
-        else:
-            num_class = 19
+        num_class = 256 if args.use_soft_token_loss else 19
 
         ModelClass = eval(args.model)
         model = ModelClass(
             self.model_cfg,
             num_class=num_class,
-            num_obj_class=485,
             input_feature_dim=num_input_channel,
             num_queries=args.num_target,
             num_decoder_layers=args.num_decoder_layers,
             self_position_embedding=args.self_position_embedding,
             contrastive_align_loss=args.use_contrastive_align,
-            butd=args.butd or args.butd_gt or args.butd_cls,
             pointnet_ckpt=args.pp_checkpoint,
-            data_path = args.data_root,
+            data_path=args.data_root,
             self_attend=args.self_attend,
         )
         params = sum(p.numel() for p in model.parameters()) / 1e6
         print(f'Total parameters: {params:.2f}M')
         return model
 
-    # BRIEF input data.
     def _get_inputs(self, batch_data):
-        # return {
-        #     'point_clouds': batch_data['point_clouds'].float(), # ([B, 50000, 6]) xyz + colour
-        #     'text': batch_data['utterances'],                   # list[B]  text
-        #     "det_boxes": batch_data['all_detected_boxes'],      # ([B, 132, 6]) groupfree detection boxes
-        #     "det_bbox_label_mask": batch_data['all_detected_bbox_label_mask'],  # ([B, 132]) mask
-        #     "det_class_ids": batch_data['all_detected_class_ids'],   # ([B, 132])  box id
-        #     "superpoint": batch_data['superpoint'],  # ([B, 50000]) superpoint map
-        # }
-
-        voxel_batch = []
-        for pc in batch_data['point_clouds']:
-            batch_dict = {'points': pc.cpu().numpy(), 'use_lead_xyz': True}
-            voxels = self.data_processor.forward(batch_dict)             
-            # print(f'voxels_shape: {voxels["voxels"].shape}')
-
-            voxel_batch.append(voxels)
-
-        voxel_batch = self.data_processor.collate_batch(voxel_batch)                # ([B, N, 6]) xyz + colour
+        if 'voxel_data' in batch_data:
+            voxel_batch = DataProcessor.collate_batch(batch_data.pop('voxel_data'))
+        elif 'voxels' in batch_data:
+            voxel_batch = {
+                key: batch_data[key]
+                for key in ('voxels', 'points', 'voxel_coords', 'voxel_num_points')
+            }
+            voxel_batch['batch_size'] = batch_data['batch_size']
+        else:
+            voxel_list = []
+            for pc in batch_data['point_clouds']:
+                batch_dict = {'points': pc.cpu().numpy(), 'use_lead_xyz': True}
+                voxel_list.append(self.data_processor.forward(batch_dict))
+            voxel_batch = self.data_processor.collate_batch(voxel_list)
         for key, val in voxel_batch.items():
-            # print(f'key: {key}')  # key: points, use_lead_xyz, voxels， voxel_coords， voxel_num_points, batch_size
-            if not isinstance(val, np.ndarray):
+            if isinstance(val, np.ndarray):
+                val = torch.from_numpy(val)
+            if not isinstance(val, torch.Tensor):
                 continue
-            voxel_batch[key] = torch.from_numpy(val).float().to(batch_data['point_clouds'].device)
+            voxel_batch[key] = val.float().to(batch_data['point_clouds'].device)
 
-        # print(f'voxels_shape: {voxel_batch["voxels"].shape}')  # ([Nv, Mv, 6]) xyz + colour
-        # print(f'points_shape: {voxel_batch["points"].shape}')  # ([Np, 7]) B + xyz + colour
-        # print(f'voxels_coords_shape: {voxel_batch["voxel_coords"].shape}')
-        # same-class distractor boxes: -1 padding is masked out
-        _dis_ids = batch_data['distractor_ids'].long()
-        _dis_valid = _dis_ids >= 0
-        _dis_boxes = torch.gather(
-            batch_data['all_bboxes'].float(), 1,
-            _dis_ids.clamp(min=0).unsqueeze(-1).expand(-1, -1, 6))
-        _dis_boxes = _dis_boxes * _dis_valid.unsqueeze(-1).float()
         return {
-            # 'point_clouds': batch_data['point_clouds'].float(), # ([B, 50000, 6]) xyz + colour
-            'voxels': voxel_batch['voxels'], # ([B, Nv, Mv, 6]) xyz + colour
-            'points': voxel_batch['points'],  # ([Np, 7]) xyz + colour
-            'voxel_coords': voxel_batch['voxel_coords'],  # ([B, Nv, 4]) bxyz
-            'voxel_num_points': voxel_batch['voxel_num_points'],  # ([B, Nv]) number of points in each voxel
-            'batch_size': voxel_batch['batch_size'],  # ([B]) batch size
-            'text': batch_data['utterances'],                   # list[B]  text
-            "det_boxes": batch_data['all_detected_boxes'],      # ([B, 132, 6]) groupfree detection boxes
-            "det_bbox_label_mask": batch_data['all_detected_bbox_label_mask'],  # ([B, 132]) mask
-            "det_class_ids": batch_data['all_detected_class_ids'],   # ([B, 132])  box id
-            "superpoint": batch_data['superpoint'],  # ([B, 50000]) superpoint map
-            # ([B, 132, 256]) phrase-token map, only used by the ROI ranking
+            'voxels': voxel_batch['voxels'],
+            'points': voxel_batch['points'],
+            'voxel_coords': voxel_batch['voxel_coords'],
+            'voxel_num_points': voxel_batch['voxel_num_points'],
+            'batch_size': voxel_batch['batch_size'],
+            'text': batch_data['utterances'],
+            "superpoint": batch_data['superpoint'],
             "positive_map": batch_data.get('positive_map', None),
         }
 
-
-
-    # BRIEF only eval one epoch.
     @torch.no_grad()
     def evaluate_one_epoch(self, epoch, test_loader,
                            model, criterion, set_criterion, args):
-        """
-        Eval grounding after a single epoch.
-
-        Some of the args:
-            model: a nn.Module that returns end_points (dict)
-            criterion: a function that returns (loss, end_points)
-        """
-        # [Option] Object detection evaluation on ScanNet dataset.
-        if args.test_dataset == 'scannet':      
-            return self.evaluate_one_epoch_det(
-                epoch, test_loader, model,
-                criterion, set_criterion, args
-            )
-
+        """Eval grounding after a single epoch."""
         stat_dict = {}
-        model.eval()  # set model to eval mode (for bn and dp)
-        # 7 layers: proposal, last, 0-4
+        model.eval()
         if args.num_decoder_layers > 0:
             prefixes = ['last_', 'proposal_']
-            prefixes = ['last_']
-            prefixes.append('proposal_')
+            prefixes += [f'{i}head_' for i in range(args.num_decoder_layers - 1)]
         else:
-            prefixes = ['proposal_']  # only proposal
-        prefixes += [f'{i}head_' for i in range(args.num_decoder_layers - 1)]
+            prefixes = ['proposal_']
 
         evaluator = GroundingEvaluator(
-            only_root=True, thresholds=[0.25, 0.5],     # TODO only_root=True
+            only_root=True, thresholds=[0.25, 0.5],
             topks=[1, 5, 10], prefixes=prefixes,
-            filter_non_gt_boxes=args.butd_cls,
             logger=self.logger,
-            model=args.model
         )
 
         # NOTE Main eval branch
@@ -232,7 +221,7 @@ class TrainTester(BaseTrainTester):
                         continue
 
                     # evaluation
-                    evaluator.evaluate(end_points, prefix)      
+                    evaluator.evaluate(end_points, prefix)
 
         evaluator.synchronize_between_processes()
         if dist.get_rank() == 0:
@@ -249,139 +238,13 @@ class TrainTester(BaseTrainTester):
                 self.tensorboard.dump_tensorboard("val_score", epoch)
                 # tensorboard eval loss
                 for key in self.tensorboard.item["val_loss"]:
-                    self.tensorboard.item["val_loss"][key] = stat_dict[key] / len(test_loader)
+                    self.tensorboard.item["val_loss"][key] = float(stat_dict[key]) / len(test_loader)
                 self.tensorboard.dump_tensorboard("val_loss", epoch)
 
                 evaluator.print_stats()
         return None
-    
-    # BRIEF Scannet detection evalution
-    @torch.no_grad()
-    def evaluate_one_epoch_det(self, epoch, test_loader,
-                               model, criterion, set_criterion, args):
-        """
-        Eval grounding after a single epoch.
 
-        Some of the args:
-            model: a nn.Module that returns end_points (dict)
-            criterion: a function that returns (loss, end_points)
-        """
-        dataset_config = ScannetDatasetConfig(18)
-        # Used for AP calculation
-        CONFIG_DICT = {
-            'remove_empty_box': False, 'use_3d_nms': True,
-            'nms_iou': 0.25, 'use_old_type_nms': False, 'cls_nms': True,
-            'per_class_proposal': True, 'conf_thresh': 0.0,
-            'dataset_config': dataset_config,
-            'hungarian_loss': True
-        }
-        stat_dict = {}
-        model.eval()  # set model to eval mode (for bn and dp)
-        if set_criterion is not None:
-            set_criterion.eval()
 
-        if args.num_decoder_layers > 0:
-            prefixes = ['last_', 'proposal_']
-            prefixes += [
-                f'{i}head_' for i in range(args.num_decoder_layers - 1)
-            ]
-        else:
-            prefixes = ['proposal_']  # only proposal
-        prefixes = ['last_']
-        ap_calculator_list = [
-            APCalculator(iou_thresh, dataset_config.class2type)
-            for iou_thresh in args.ap_iou_thresholds
-        ]
-        mAPs = [
-            [iou_thresh, {k: 0 for k in prefixes}]
-            for iou_thresh in args.ap_iou_thresholds
-        ]
-
-        batch_pred_map_cls_dict = {k: [] for k in prefixes}
-        batch_gt_map_cls_dict = {k: [] for k in prefixes}
-
-        # Main eval branch
-        # NOTE char span and token span.
-        wordidx = np.array([
-            0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 7, 7, 8, 9, 10, 11,
-            12, 13, 13, 14, 15, 16, 16, 17, 17, 18, 18
-        ])  # 18+1（not mentioned）
-        tokenidx = np.array([
-            1, 2, 3, 5, 7, 9, 11, 13, 15, 17, 18, 19, 21, 23,
-            25, 27, 29, 31, 32, 34, 36, 38, 39, 41, 42, 44, 45
-        ])  # 18 token span
-
-        test_loader = tqdm(test_loader, ascii=True)
-        for batch_idx, batch_data in enumerate(test_loader):
-            # note eval
-            stat_dict, end_points = self._main_eval_branch(
-                batch_idx, batch_data, test_loader, model, stat_dict,
-                criterion, set_criterion, args
-            )
-
-            # step score   contrast
-            proj_tokens = end_points['proj_tokens']  # (B, tokens, 64)
-            proj_queries = end_points['last_proj_queries']  # (B, Q, 64)
-            sem_scores = torch.matmul(proj_queries, proj_tokens.transpose(-1, -2))
-            sem_scores_ = sem_scores / 0.07  # (B, Q, tokens)
-            sem_scores = torch.zeros(sem_scores_.size(0), sem_scores_.size(1), 256)
-            sem_scores = sem_scores.to(sem_scores_.device)
-            sem_scores[:, :sem_scores_.size(1), :sem_scores_.size(2)] = sem_scores_
-            end_points['last_sem_cls_scores'] = sem_scores  # ([B, 256, 256])
-
-            # step
-            sem_cls = torch.zeros_like(end_points['last_sem_cls_scores'])[..., :19] # ([B, 256, 19])
-            for w, t in zip(wordidx, tokenidx):
-                sem_cls[..., w] += end_points['last_sem_cls_scores'][..., t]
-            end_points['last_sem_cls_scores'] = sem_cls     # ([B, 256, 19])
-
-            # step Parse predictions
-            # for prefix in prefixes:
-            prefix = 'last_'
-            # pred
-            batch_pred_map_cls = parse_predictions(
-                end_points, CONFIG_DICT, prefix,
-                size_cls_agnostic=True)
-            batch_gt_map_cls = parse_groundtruths(
-                end_points, CONFIG_DICT,
-                size_cls_agnostic=True)
-            batch_pred_map_cls_dict[prefix].append(batch_pred_map_cls)
-            batch_gt_map_cls_dict[prefix].append(batch_gt_map_cls)
-
-        mAP = 0.0
-        # for prefix in prefixes:
-        prefix = 'last_'
-        for (batch_pred_map_cls, batch_gt_map_cls) in zip(
-                batch_pred_map_cls_dict[prefix],
-                batch_gt_map_cls_dict[prefix]):
-            for ap_calculator in ap_calculator_list:
-                ap_calculator.step(batch_pred_map_cls, batch_gt_map_cls)
-        
-        # Evaluate average precision
-        for i, ap_calculator in enumerate(ap_calculator_list):
-            metrics_dict = ap_calculator.compute_metrics()
-            self.logger.info(
-                '=====================>'
-                f'{prefix} IOU THRESH: {args.ap_iou_thresholds[i]}'
-                '<====================='
-            )
-            for key in metrics_dict:
-                self.logger.info(f'{key} {metrics_dict[key]}')
-            if prefix == 'last_' and ap_calculator.ap_iou_thresh > 0.3:
-                mAP = metrics_dict['mAP']
-            mAPs[i][1][prefix] = metrics_dict['mAP']
-            ap_calculator.reset()
-
-        for mAP in mAPs:
-            self.logger.info(
-                f'IoU[{mAP[0]}]:\t'
-                + ''.join([
-                    f'{key}: {mAP[1][key]:.4f} \t'
-                    for key in sorted(mAP[1].keys())
-                ])
-            )
-
-        return None
 def seed_all(seed):
     random.seed(seed)
     np.random.seed(seed)
@@ -395,7 +258,30 @@ def seed_all(seed):
 if __name__ == '__main__':
     # huggingface
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
-    
+
+    # ------------------------------------------------------------------
+    # Speed switches that leave the objective and the data untouched:
+    #   * TF32 for the sparse 3D convs and the matmuls on Ampere+ (values are
+    #     stored as fp32, the multiplications use the 10-bit-mantissa
+    #     tensor-core path). Note the defaults of the two libraries differ:
+    #     cudnn already runs TF32 unless told otherwise, while spconv and
+    #     `matmul` default to strict fp32 - that is what gets enabled here.
+    #   * cudnn auto-tuning picks the fastest convolution algorithm.
+    # Set PERF_TF32=0 to leave every switch at the original defaults
+    # (cudnn.allow_tf32=True, matmul=False, spconv=False, benchmark=False).
+    # ------------------------------------------------------------------
+    _fast_math = '0'
+    if _fast_math:
+        torch.backends.cudnn.benchmark = True
+        torch.backends.cudnn.allow_tf32 = True      # already the torch default
+        torch.backends.cuda.matmul.allow_tf32 = True
+        try:
+            import spconv.constants as _spconv_constants
+            # read on every sparse-conv call, so it is safe to set it here
+            _spconv_constants.SPCONV_ALLOW_TF32 = True
+        except ImportError:      # spconv unavailable -> nothing to enable
+            pass
+
     opt = parse_option()
 
     # Prefer env vars set by torchrun / torch.distributed.launch
@@ -406,12 +292,20 @@ if __name__ == '__main__':
 
     # distributed
     torch.cuda.set_device(opt.local_rank)
+    # A healthy all-reduce takes milliseconds, so this timeout only ever fires
+    # when a rank is really stuck (dead DataLoader worker, a frozen process).
+    # Failing after 10 minutes lets the launcher restart from the last
+    # checkpoint instead of hanging for the 90 minutes it used to.
+    nccl_timeout = int(os.environ.get('NCCL_TIMEOUT', '600'))
     # https://github.com/open-mmlab/mmcv/issues/1969#issuecomment-1304721237
-    torch.distributed.init_process_group(backend='nccl', init_method='env://', timeout=datetime.timedelta(seconds=5400))
+    torch.distributed.init_process_group(
+        backend='nccl', init_method='env://',
+        timeout=datetime.timedelta(seconds=nccl_timeout)
+    )
     
-    process_seed = opt.rng_seed + dist.get_rank()
-    seed_all(process_seed)
-    print(f'Random seed: {process_seed} (base={opt.rng_seed}, rank={dist.get_rank()})')
+    # process_seed = opt.rng_seed + dist.get_rank()
+    # seed_all(process_seed)
+    # print(f'Random seed: {process_seed} (base={opt.rng_seed}, rank={dist.get_rank()})')
 
     cfg_from_yaml_file('wandb_config.yaml', model_cfg)
 

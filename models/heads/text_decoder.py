@@ -10,7 +10,6 @@ class SWA(nn.Module):
     def __init__(self, d_model=256, nhead=8, dropout=0.0):
         super().__init__()
         self.attn = MultiheadAttention(d_model, nhead, dropout=dropout)
-        self.norm = nn.LayerNorm(d_model)
         self.dropout = nn.Dropout(dropout)
         self._reset_parameters()
         self.nhead = nhead
@@ -41,9 +40,8 @@ class SWA(nn.Module):
             output, output_weight, src_weight = self.attn(query, k, v)
         self.dropout(output)
         output = output + query
-        self.norm(output)
 
-        return output.transpose(0,1), output_weight, src_weight # (b, n_q, d_model), (b, n_q, n_v)
+        return output.transpose(0, 1), output_weight, src_weight
 
 class FFN(nn.Module):
 

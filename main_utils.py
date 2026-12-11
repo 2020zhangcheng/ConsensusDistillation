@@ -12,10 +12,12 @@
 
 import argparse
 import contextlib
+import copy
 import json
 import os
 import random
 import time
+import math
 
 import numpy as np
 import torch
@@ -26,6 +28,11 @@ import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel
 
 from models import HungarianMatcher, SetCriterion, compute_hungarian_loss
+from models.losses.dualview import (
+    build_mask_lang_consensus,
+    extract_mask_lang_view,
+    mask_lang_consensus_loss,
+)
 from utils import get_scheduler, setup_logger
 
 from utils import record_tensorboard
@@ -47,33 +54,61 @@ def parse_option():
     parser.add_argument('--self_position_embedding', default='loc_learned',
                         type=str, help='(none, xyz_learned, loc_learned)')
     parser.add_argument('--self_attend', action='store_true')
-    parser.add_argument('--model', type=str, default='BeaUTyDETR')
+    parser.add_argument('--model', type=str, default='PVGround')
 
     # Loss
     parser.add_argument('--query_points_obj_topk', default=4, type=int)
     parser.add_argument('--use_contrastive_align', action='store_true')
     parser.add_argument('--use_soft_token_loss', action='store_true')
-    parser.add_argument('--detect_intermediate', action='store_true')
     parser.add_argument('--joint_det', action='store_true')
 
     # Data
     parser.add_argument('--batch_size', type=int, default=8,
                         help='Batch Size during training')
     parser.add_argument('--dataset', type=str, default=['scanrefer'],
-                        nargs='+', help='list of datasets to train on')
-    parser.add_argument('--test_dataset', default='scanrefer')
+                        nargs='+', choices=['scanrefer', 'nr3d'],
+                        help='datasets to train on')
+    parser.add_argument('--test_dataset', default='scanrefer',
+                        choices=['scanrefer', 'nr3d'])
     parser.add_argument('--data_root', default='./')
-    parser.add_argument('--use_height', action='store_true',
-                        help='Use height signal in input.')
     parser.add_argument('--use_color', action='store_true',
-                        help='Use RGB color in input.')     # color
-    parser.add_argument('--use_multiview', action='store_true')
-    parser.add_argument('--wo_obj_name', default='None')    # grounding without object name
-    parser.add_argument('--butd', action='store_true')
-    parser.add_argument('--butd_gt', action='store_true')
-    parser.add_argument('--butd_cls', action='store_true')
-    parser.add_argument('--augment_det', action='store_true')
-    parser.add_argument('--num_workers', type=int, default=4)
+                        help='Use RGB color in input.')
+    parser.add_argument('--wo_obj_name', default='None')
+    parser.add_argument('--mirror_chirality_prob', type=float, default=0.0)
+    parser.add_argument('--view_synonym_prob', type=float, default=0.0)
+    parser.add_argument('--rel_synonym_prob', type=float, default=0.0)
+    parser.add_argument('--bucket_b_d4_reflect', action='store_true')
+    parser.add_argument('--bucket_c_exact_d4', action='store_true')
+    parser.add_argument('--scale_jitter', type=float, default=0.02)
+    parser.add_argument('--color_aug_v2', action='store_true')
+
+    # Dual-view mask_lang consensus
+    parser.add_argument('--dual_view', action='store_true')
+    parser.add_argument('--consistency_weight', type=float, default=0.5)
+    parser.add_argument('--cons_type', default='mask_lang',
+                        choices=['mask_lang'])
+    parser.add_argument('--w_mask_cons', type=float, default=0.5,
+                        help='weight for target superpoint mask consensus')
+    parser.add_argument('--w_lang_cons', type=float, default=0.25,
+                        help='weight for 7-slot language KL consensus')
+    parser.add_argument('--cand_score_temp', type=float, default=0.1,
+                        help='temperature on signed candidate scores for posterior alpha')
+    parser.add_argument('--lang_target_only', action='store_true',
+                        help='restrict L_lang 7-slot KL to target slot 0')
+    parser.add_argument('--w_box_cons', type=float, default=0.0,
+                        help='weight for Top-K 3D box equivariant consensus')
+    parser.add_argument('--box_cons_topk', type=int, default=4,
+                        help='number of target-cluster queries refined by L_box')
+    parser.add_argument('--pos_thr', type=float, default=0.5, help='IoU threshold for target query match')
+    parser.add_argument('--neg_thr', type=float, default=0.25, help='IoU threshold for distractor/cluster match')
+    parser.add_argument('--cons_warmup_frac', type=float, default=0.2)
+    parser.add_argument('--ema_decay', type=float, default=0.996,
+                        help='EMA momentum for teacher model')
+    parser.add_argument('--ema_gate_iou', type=float, default=0.5,
+                        help='min teacher top-1 IoU with GT to distill a sample (<=0 disables)')
+    parser.add_argument('--ema_min_cands', type=int, default=4,
+                        help='minimum candidate objects per sample')
+    parser.add_argument('--num_workers', type=int, default=8)
 
     # Training
     parser.add_argument('--start_epoch', type=int, default=1)
@@ -121,14 +156,12 @@ def parse_option():
     # keep --local_rank for backward compatibility.
     parser.add_argument('--local_rank', '--local-rank', type=int, default=-1,
                         help='local rank for DistributedDataParallel')
-    parser.add_argument('--ap_iou_thresholds', type=float, default=[0.25, 0.5],
-                        nargs='+', help='A list of AP IoU thresholds')
     parser.add_argument("--rng_seed", type=int, default=111, help='manual seed')
     parser.add_argument("--debug", action='store_true',
                         help="try to overfit few samples")
     parser.add_argument('--eval', default=False, action='store_true')
     parser.add_argument('--eval_train', action='store_true')
-    parser.add_argument('--pp_checkpoint', default=None)    # pointnet checkpoint
+    parser.add_argument('--pp_checkpoint', default=None)
     parser.add_argument('--reduce_lr', action='store_true')
 
     args, _ = parser.parse_known_args()
@@ -213,6 +246,113 @@ def save_checkpoint(args, epoch, model, optimizer, scheduler, save_cur=False):
         print("not saving checkpoint")
 
 
+class DualViewBatchSampler:
+    """Yield ``[(idx, 0, seed) ...] + [(idx, 1, seed) ...]`` for every step.
+
+    Both views of the same samples travel in one batch, so the two forwards see
+    exactly the same scenes in the same order and the object-level distributions
+    can be compared element by element. ``Dataset.__getitem__`` understands the
+    tuples, ``view=0`` being the untouched input.
+
+    ``seed`` is drawn per (index, epoch) here and handed to both views: the
+    synthetic scannet prompts draw their utterance and target with ``np.random``
+    inside the item, so without a shared seed the clean and the augmented view
+    would describe *different* objects and the consistency term would be
+    meaningless.
+    """
+
+    def __init__(self, sampler, batch_size):
+        self.sampler = sampler
+        self.batch_size = batch_size
+        self.epoch = 0
+
+    def set_epoch(self, epoch):
+        if hasattr(self.sampler, 'set_epoch'):
+            self.sampler.set_epoch(epoch)
+        self.epoch = epoch
+
+    def __iter__(self):
+        indices = list(self.sampler)
+        n = self.batch_size
+        rng = random.Random(0x5EED + self.epoch)
+        for start in range(0, len(indices) - n + 1, n):
+            chunk = indices[start:start + n]
+            seeds = [rng.randrange(2 ** 31) for _ in chunk]
+            yield ([(i, 0, s) for i, s in zip(chunk, seeds)]
+                   + [(i, 1, s) for i, s in zip(chunk, seeds)])
+
+    def __len__(self):
+        return len(self.sampler) // self.batch_size
+
+
+def split_view_batch(batch, half):
+    """Split a collated ``2 * half`` batch into its two view halves.
+
+    ``points`` / ``voxels`` / ``voxel_num_points`` / ``voxel_coords`` are
+    concatenated along the points axis rather than stacked along a batch axis,
+    so they are split with the sample index stored in their first column (for
+    ``voxels`` / ``voxel_num_points`` the mask comes from ``voxel_coords``,
+    whose rows are produced in the same order). Everything else has a real
+    leading batch dimension.
+
+    The second half is renumbered to ``[0, half)`` - otherwise the sparse
+    convolution would see batch indices in ``[half, 2 * half)``.
+    """
+    n = 2 * half
+    coords = batch.get('voxel_coords')
+    pts = batch.get('points')
+
+    def take(val, mask):
+        if torch.is_tensor(val):
+            return val[torch.as_tensor(mask, device=val.device)]
+        return val[np.asarray(mask)]
+
+    vox_mask = None
+    if coords is not None:
+        idx = coords[:, 0]
+        idx = idx.cpu().numpy() if torch.is_tensor(idx) else np.asarray(idx)
+        vox_mask = idx < half
+    pts_mask = None
+    if pts is not None:
+        idx = pts[:, 0]
+        idx = idx.cpu().numpy() if torch.is_tensor(idx) else np.asarray(idx)
+        pts_mask = idx < half
+
+    first, second = {}, {}
+    voxel_keys = ('voxels', 'voxel_num_points', 'voxel_coords')
+    for key, val in batch.items():
+        if key in voxel_keys and vox_mask is not None:
+            first[key] = take(val, vox_mask)
+            second[key] = take(val, ~vox_mask)
+            continue
+        if key == 'points' and pts_mask is not None:
+            first[key] = take(val, pts_mask)
+            second[key] = take(val, ~pts_mask)
+            continue
+
+        lead = None
+        if isinstance(val, (torch.Tensor, np.ndarray)) and getattr(val, 'ndim', 0) > 0:
+            lead = val.shape[0]
+        elif isinstance(val, (list, tuple)):
+            lead = len(val)
+        if lead == n:
+            first[key] = val[:half]
+            second[key] = val[half:]
+        else:
+            first[key] = val
+            second[key] = val
+
+    first['batch_size'] = half
+    second['batch_size'] = half
+    for key in ('voxel_coords', 'points'):
+        val = second.get(key)
+        if val is not None:
+            val = val.copy() if isinstance(val, np.ndarray) else val.clone()
+            val[:, 0] -= half
+            second[key] = val
+    return first, second
+
+
 class BaseTrainTester:
     """Basic train/test class to be inherited."""
 
@@ -255,6 +395,10 @@ class BaseTrainTester:
         return train_dataset, test_dataset
 
 
+    def get_collate_fn(self):
+        """Optional custom ``collate_fn`` (``None`` keeps the default one)."""
+        return None
+
     # BRIEF dataloader.
     def get_loaders(self, args):
         """Initialize data loaders."""
@@ -271,33 +415,54 @@ class BaseTrainTester:
         g = torch.Generator()
         g.manual_seed(0)
 
+        # Prefetch deeper: the pipeline otherwise stalls the GPU at every step
+        # boundary. Workers are kept alive across epochs for training only, so
+        # the validation pass does not leave a second pool of idle processes
+        # (each worker holds a copy-on-write view of the whole dataset).
+        nw = int(getattr(args, 'num_workers', 0))
+        loader_kwargs = dict(
+            num_workers=nw,
+            worker_init_fn=seed_worker,
+            pin_memory=True,
+            prefetch_factor=4 if nw > 0 else None,
+            collate_fn=self.get_collate_fn(),
+        )
+
         if args.eval:
             train_loader = None
         else:
             train_sampler = DistributedSampler(train_dataset)
-            train_loader = DataLoader(
-                train_dataset,
-                batch_size=args.batch_size,
-                shuffle=False,      # TODO 
-                num_workers=args.num_workers,
-                worker_init_fn=seed_worker,
-                pin_memory=True,
-                sampler=train_sampler,
-                drop_last=True,
-                generator=g
-            )
+            if getattr(args, 'dual_view', False):
+                # One batch carries the clean and the augmented view of the same
+                # samples; ``split_view_batch`` separates them in the loop.
+                train_loader = DataLoader(
+                    train_dataset,
+                    batch_sampler=DualViewBatchSampler(train_sampler, args.batch_size),
+                    generator=g,
+                    persistent_workers=nw > 0,
+                    **loader_kwargs
+                )
+            else:
+                train_loader = DataLoader(
+                    train_dataset,
+                    batch_size=args.batch_size,
+                    shuffle=False,      # TODO 
+                    sampler=train_sampler,
+                    drop_last=True,
+                    generator=g,
+                    persistent_workers=nw > 0,
+                    **loader_kwargs
+                )
         
         test_sampler = DistributedSampler(test_dataset, shuffle=False)
         test_loader = DataLoader(
             test_dataset,
             batch_size=args.batch_size,
             shuffle=False,
-            num_workers=args.num_workers,
-            worker_init_fn=seed_worker,
-            pin_memory=True,
             sampler=test_sampler,
             drop_last=False,
-            generator=g
+            generator=g,
+            **loader_kwargs
         )
         return train_loader, test_loader
 
@@ -447,10 +612,13 @@ class BaseTrainTester:
             model = model.cuda()
 
         # note Distributed Data-Parallel Training (DDP)
+        # Every parameter takes part in the forward graph now that the unused
+        # ``text_query_proj`` branch is gone, so DDP does not have to search for
+        # unused parameters on every iteration.
         model = DistributedDataParallel(
             model, device_ids=[args.local_rank],
             output_device=args.local_rank,
-            broadcast_buffers=False, find_unused_parameters=True
+            broadcast_buffers=False, find_unused_parameters=False
         )
 
         # Check for a checkpoint
@@ -480,15 +648,36 @@ class BaseTrainTester:
         if getattr(args, 'amp', False):
             self.logger.info('AMP enabled (GradScaler, fp16 autocast)')
 
+        ema_model = None
+        if getattr(args, 'dual_view', False):
+            src_model = model.module if hasattr(model, 'module') else model
+            ema_model = copy.deepcopy(src_model)
+            ema_model.eval()
+            for p in ema_model.parameters():
+                p.requires_grad_(False)
+            self.logger.info(
+                f'EMA teacher initialized (decay={getattr(args, "ema_decay", 0.996)}, '
+                f'gate_iou={getattr(args, "ema_gate_iou", 0.5)}, '
+                f'min_cands={getattr(args, "ema_min_cands", 4)})'
+            )
+
         for epoch in range(args.start_epoch, args.max_epoch + 1):
-            train_loader.sampler.set_epoch(epoch)
+            # A DataLoader built from ``batch_sampler`` still exposes a
+            # SequentialSampler as ``.sampler``, which has no ``set_epoch``, so
+            # the dual-view sampler has to be preferred when present.
+            batch_sampler = getattr(train_loader, 'batch_sampler', None)
+            if batch_sampler is not None and hasattr(batch_sampler, 'set_epoch'):
+                batch_sampler.set_epoch(epoch)
+            else:
+                train_loader.sampler.set_epoch(epoch)
             tic = time.time()
 
             # train *
             self.train_one_epoch(
                 epoch, train_loader, model,
                 criterion, set_criterion,
-                optimizer, scheduler, args, scaler=scaler
+                optimizer, scheduler, args, scaler=scaler,
+                ema_model=ema_model
             )
             
             # log
@@ -501,22 +690,26 @@ class BaseTrainTester:
                 )
             )
 
-            # save model and validate
-            if epoch % args.val_freq == 0:
+            # save model every --save_freq epochs (independent of validation,
+            # so a crash costs at most save_freq epochs of work)
+            if epoch % args.save_freq == 0:
                 if dist.get_rank() == 0:
                     save_checkpoint(args, epoch, model, optimizer, scheduler)
-                
-                # validate *
+
+            # validate every --val_freq epochs
+            if epoch % args.val_freq == 0:
                 print("Test evaluation.......")
                 self.evaluate_one_epoch(
                     epoch, test_loader,
                     model, criterion, set_criterion, args
                 )
 
-        # Training is over
-        save_checkpoint(args, 'last', model, optimizer, scheduler, True)
+        # Training is over. Only rank 0 writes the shared last checkpoint;
+        # concurrent DDP writers can otherwise corrupt the file.
         saved_path = os.path.join(args.log_dir, 'ckpt_epoch_last.pth')
-        self.logger.info("Saved in {}".format(saved_path))
+        if dist.get_rank() == 0:
+            save_checkpoint(args, 'last', model, optimizer, scheduler, True)
+            self.logger.info("Saved in {}".format(saved_path))
         self.evaluate_one_epoch(
             args.max_epoch, test_loader,
             model, criterion, set_criterion, args
@@ -549,21 +742,54 @@ class BaseTrainTester:
 
     @staticmethod
     def _accumulate_stats(stat_dict, end_points):
+        """Accumulate scalars without syncing the GPU at every key.
+
+        Scalars are summed as GPU tensors and only converted to ``float`` where
+        they are logged (every ``print_freq`` steps), which removes dozens of
+        device synchronisations per iteration.
+        """
         for key in end_points:
             if 'loss' in key or 'acc' in key or 'ratio' in key:
-                if key not in stat_dict:
-                    stat_dict[key] = 0
-                if isinstance(end_points[key], (float, int)):
-                    stat_dict[key] += end_points[key]
+                val = end_points[key]
+                if torch.is_tensor(val):
+                    # losses are 1-element tensors (num_boxes has shape [1]);
+                    # anything bigger is a per-query vector and is not logged
+                    if val.numel() != 1:
+                        continue
+                    val = val.reshape(()).detach()
+                elif isinstance(val, (float, int)):
+                    val = float(val)
                 else:
-                    stat_dict[key] += end_points[key].item()
+                    continue
+                stat_dict[key] = stat_dict.get(key, 0) + val
         return stat_dict
 
 
     # BRIEF Training
+    def _forward_view(self, batch_data, model, criterion, set_criterion, args,
+                      use_amp):
+        """Forward one view and compute its grounding loss.
+
+        Kept separate so the dual-view loop can run the same code twice (clean
+        view and augmented view) without holding two graphs at once.
+        """
+        inputs = self._get_inputs(batch_data)
+        with torch.amp.autocast('cuda', enabled=use_amp):
+            end_points = model(inputs)
+
+        for key in batch_data:
+            assert (key not in end_points)
+            end_points[key] = batch_data[key]
+        with torch.amp.autocast('cuda', enabled=use_amp):
+            loss, end_points = self._compute_loss(
+                end_points, criterion, set_criterion, args
+            )
+        return loss, end_points
+
     def train_one_epoch(self, epoch, train_loader, model,
                         criterion, set_criterion,
-                        optimizer, scheduler, args, scaler=None):
+                        optimizer, scheduler, args, scaler=None,
+                        ema_model=None):
         """
         Run a single epoch.
 
@@ -584,37 +810,243 @@ class BaseTrainTester:
 
         # Loop over batches
         train_loader = tqdm(train_loader, ascii=True)
-        for batch_idx, batch_data in enumerate(train_loader):
-            # Move to GPU
-            batch_data = self._to_gpu(batch_data)
-            # get the input data: pointcloud and text
-            inputs = self._get_inputs(batch_data)
+        dual = bool(getattr(args, 'dual_view', False))
+        consistency_weight = float(getattr(args, 'consistency_weight', 0.5))
+        if dual:
+            ema_d = float(getattr(args, 'ema_decay', 0.996))
+            cand_t = float(getattr(args, 'cand_score_temp', 0.1))
+            if not (0.0 <= ema_d < 1.0):
+                raise ValueError('--ema_decay must be in [0, 1)')
+            if not (math.isfinite(cand_t) and cand_t > 0):
+                raise ValueError('--cand_score_temp must be finite and > 0')
+            frac = float(getattr(args, 'cons_warmup_frac', 0.2))
+            if not 0.0 <= frac <= 1.0:
+                raise ValueError('--cons_warmup_frac must be in [0, 1]')
+            if ema_model is None:
+                raise ValueError('dual_view requires an initialized ema_model')
+        iters_per_epoch = max(1, len(train_loader))
+        total_iters = max(1, iters_per_epoch * max(1, args.max_epoch))
+        cons_warm = max(1, int(getattr(args, 'cons_warmup_frac', 0.2) * total_iters))
 
-            # stop DDP from all-reducing on partial accumulation windows
+        for batch_idx, batch_data in enumerate(train_loader):
+            batch_data = self._to_gpu(batch_data)
+
             is_last = (batch_idx + 1) == n_batches
             sync_grads = ((batch_idx + 1) % accum_steps == 0) or is_last
-            no_sync = hasattr(model, 'no_sync') and not sync_grads
-            ctx = model.no_sync() if no_sync else contextlib.nullcontext()
 
-            with ctx:
-                # note Forward pass
-                with torch.amp.autocast('cuda', enabled=use_amp):
-                    end_points = model(inputs)
+            if dual:
+                clean, augmented = split_view_batch(
+                    batch_data, int(batch_data['batch_size']) // 2)
+                halves = (clean, augmented)
+                views = (0, 1)
+                micro_batches = [halves[0], halves[1]]
+            else:
+                views = (1,)
+                micro_batches = [batch_data]
 
-                # note Compute loss and gradients, update parameters.
-                for key in batch_data:
-                    assert (key not in end_points)
-                    end_points[key] = batch_data[key]
-                with torch.amp.autocast('cuda', enabled=use_amp):
-                    loss, end_points = self._compute_loss(
-                        end_points, criterion, set_criterion, args
+            ema_ref = None
+            if dual:
+                tea_pos_thr = float(getattr(args, 'pos_thr', 0.5))
+                tea_neg_thr = float(getattr(args, 'neg_thr', 0.25))
+                tea_gate_iou = float(getattr(args, 'ema_gate_iou', 0.5))
+                tea_min_cands = int(getattr(args, 'ema_min_cands', 4))
+                tea_keys = (
+                    'center_label', 'size_gts', 'box_label_mask',
+                    'positive_map', 'modify_positive_map',
+                    'pron_positive_map', 'rel_positive_map',
+                    'other_entity_map', 'all_bboxes', 'all_bbox_label_mask',
+                    'distractor_ids', 'target_id', 'dual_sym_op',
+                )
+                with torch.no_grad():
+                    ema_in0 = self._get_inputs(halves[0])
+                    with torch.amp.autocast('cuda', enabled=use_amp):
+                        tea_pts0 = ema_model(ema_in0)
+                    for k in tea_keys:
+                        if k in halves[0]:
+                            tea_pts0[k] = halves[0][k]
+
+                    def _attach_tea_matcher(tea_pts, batch_v):
+                        tgt_v = [
+                            {
+                                "labels": batch_v['sem_cls_label'][b, batch_v['box_label_mask'][b].bool()],
+                                "boxes": torch.cat([
+                                    batch_v['center_label'][b, batch_v['box_label_mask'][b].bool()],
+                                    batch_v['size_gts'][b, batch_v['box_label_mask'][b].bool()],
+                                ], dim=-1),
+                                "masks": batch_v['gt_masks'][b, batch_v['box_label_mask'][b].bool()],
+                                "positive_map": batch_v['positive_map'][b, batch_v['box_label_mask'][b].bool()],
+                            }
+                            for b in range(batch_v['box_label_mask'].shape[0])
+                        ]
+                        out_v = {
+                            "pred_logits": tea_pts['last_sem_cls_scores'],
+                            "pred_boxes": torch.cat([
+                                tea_pts['last_center'],
+                                tea_pts['last_pred_size'].clamp(min=1e-6),
+                            ], dim=-1),
+                            "pred_masks": tea_pts['last_pred_masks'],
+                            "superpoints": batch_v['superpoint'],
+                        }
+                        tea_pts['last_match_indices'] = set_criterion.matcher(out_v, tgt_v)
+
+                    _attach_tea_matcher(tea_pts0, halves[0])
+                    ml_v0 = extract_mask_lang_view(
+                        tea_pts0,
+                        min_candidates=tea_min_cands,
+                        target_iou_thresh=tea_pos_thr,
+                        iou_thresh=tea_neg_thr,
+                        detach_visual=True,
+                        box_cons_topk=int(getattr(args, 'box_cons_topk', 4)),
                     )
-                # normalize so that the accumulated gradient equals the mean
-                scaled_loss = loss / accum_steps
-                if use_amp:
-                    scaler.scale(scaled_loss).backward()
-                else:
-                    scaled_loss.backward()
+                    del tea_pts0
+
+                    ema_in1 = self._get_inputs(halves[1])
+                    with torch.amp.autocast('cuda', enabled=use_amp):
+                        tea_pts1 = ema_model(ema_in1)
+                    for k in tea_keys:
+                        if k in halves[1]:
+                            tea_pts1[k] = halves[1][k]
+                    _attach_tea_matcher(tea_pts1, halves[1])
+                    ml_v1 = extract_mask_lang_view(
+                        tea_pts1,
+                        cand_obj_ids=ml_v0['cand_ids'],
+                        target_iou_thresh=tea_pos_thr,
+                        iou_thresh=tea_neg_thr,
+                        detach_visual=True,
+                        box_cons_topk=int(getattr(args, 'box_cons_topk', 4)),
+                    )
+                    del tea_pts1
+
+                    usable_both = ml_v0['usable'] & ml_v1['usable']
+                    dsets_t = halves[0].get('anno_dataset')
+                    if isinstance(dsets_t, (list, tuple)):
+                        keep_t = torch.tensor(
+                            [d != 'scannet' for d in dsets_t],
+                            device=ml_v0['cand_ids'].device, dtype=torch.bool)
+                        usable_both = usable_both & keep_t
+                    ema_ref = build_mask_lang_consensus(
+                        ml_v0, ml_v1, usable_both,
+                        cand_score_temp=float(getattr(args, 'cand_score_temp', 0.1)),
+                        gate_iou=tea_gate_iou,
+                    )
+            end_points = None
+            for step, micro_batch in enumerate(micro_batches):
+                last_micro = (step == len(micro_batches) - 1) and sync_grads
+                no_sync = hasattr(model, 'no_sync') and not last_micro
+                ctx = model.no_sync() if no_sync else contextlib.nullcontext()
+
+                with ctx:
+                    loss, view_points = self._forward_view(
+                        micro_batch, model, criterion, set_criterion, args, use_amp
+                    )
+                    cons = None
+                    if dual:
+                        dsets = micro_batch.get('anno_dataset')
+                        dev = view_points['last_center'].device
+                        keep_sample = None
+                        if isinstance(dsets, (list, tuple)):
+                            keep_sample = torch.tensor(
+                                [d != 'scannet' for d in dsets],
+                                device=dev, dtype=torch.bool)
+
+                        stu_ml = extract_mask_lang_view(
+                            view_points,
+                            cand_obj_ids=ema_ref['cand_ids'],
+                            target_iou_thresh=getattr(args, 'pos_thr', 0.5),
+                            iou_thresh=getattr(args, 'neg_thr', 0.25),
+                            detach_visual=False,
+                            box_cons_topk=int(getattr(args, 'box_cons_topk', 4)),
+                        )
+                        stu_usable = stu_ml['usable']
+                        if keep_sample is not None:
+                            stu_usable = stu_usable & keep_sample
+                        v_mask = stu_usable & ema_ref['hit_mask']
+                        v_lang = stu_usable & ema_ref['hit_lang']
+                        v_box = stu_usable & ema_ref['hit_box']
+                        cons, l_mask, l_lang, l_box = mask_lang_consensus_loss(
+                            stu_ml, ema_ref, v_mask, v_lang,
+                            valid_box=v_box,
+                            view_idx=views[step],
+                            w_mask=float(getattr(args, 'w_mask_cons', 0.5)),
+                            w_lang=float(getattr(args, 'w_lang_cons', 0.25)),
+                            w_box=float(getattr(args, 'w_box_cons', 0.0)),
+                            lang_target_only=bool(getattr(args, 'lang_target_only', False)),
+                        )
+                        n_views_f = float(len(micro_batches))
+                        stat_dict['cons_loss_mask'] = stat_dict.get(
+                            'cons_loss_mask', 0) + l_mask / n_views_f
+                        stat_dict['cons_loss_lang'] = stat_dict.get(
+                            'cons_loss_lang', 0) + l_lang / n_views_f
+                        stat_dict['cons_loss_box'] = stat_dict.get(
+                            'cons_loss_box', 0) + l_box / n_views_f
+                        if step == 1:
+                            v_any = v_mask | v_lang | v_box
+                            w_any = v_any.to(stu_ml['slot_probs'].dtype)
+                            denom = w_any.sum().clamp(min=1.0)
+                            n_cands = ema_ref['cand_mask'].sum(dim=-1).to(
+                                stu_ml['slot_probs'].dtype)
+                            base_denom = ema_ref['usable_base'].float().sum().clamp(
+                                min=1.0)
+                            stat_dict['cons_valid'] = stat_dict.get(
+                                'cons_valid', 0) + v_any.float().mean()
+                            stat_dict['cons_valid_n_mean'] = stat_dict.get(
+                                'cons_valid_n_mean', 0) + v_any.float().sum()
+                            stat_dict['cons_hit_mask'] = stat_dict.get(
+                                'cons_hit_mask', 0) + (
+                                    (ema_ref['hit_mask'] & ema_ref['usable_base']).float().sum()
+                                    / base_denom)
+                            stat_dict['cons_hit_lang'] = stat_dict.get(
+                                'cons_hit_lang', 0) + (
+                                    (ema_ref['hit_lang'] & ema_ref['usable_base']).float().sum()
+                                    / base_denom)
+                            stat_dict['cons_hit_box'] = stat_dict.get(
+                                'cons_hit_box', 0) + (
+                                    (ema_ref['hit_box'] & ema_ref['usable_base']).float().sum()
+                                    / base_denom)
+                            stat_dict['cons_box_iou'] = stat_dict.get(
+                                'cons_box_iou', 0) + (
+                                    (ema_ref['cons_box_iou'] * ema_ref['usable_base'].float()).sum()
+                                    / base_denom)
+                            stat_dict['cons_rescue_pos'] = stat_dict.get(
+                                'cons_rescue_pos', 0) + (
+                                    ema_ref['rescued_pos'].float().sum()
+                                    / base_denom)
+                            stat_dict['cons_rescue_sem'] = stat_dict.get(
+                                'cons_rescue_sem', 0) + (
+                                    ema_ref['rescued_sem'].float().sum()
+                                    / base_denom)
+                            stat_dict['cons_alpha_pos'] = stat_dict.get(
+                                'cons_alpha_pos', 0) + (
+                                    (ema_ref['alpha_pos'] * ema_ref['usable_base'].float()).sum()
+                                    / base_denom)
+                            stat_dict['cons_alpha_sem'] = stat_dict.get(
+                                'cons_alpha_sem', 0) + (
+                                    (ema_ref['alpha_sem'] * ema_ref['usable_base'].float()).sum()
+                                    / base_denom)
+                            stat_dict['cons_cand_n'] = stat_dict.get(
+                                'cons_cand_n', 0) + (n_cands * w_any).sum() / denom
+
+                        stat_dict['loss_consistency'] = stat_dict.get(
+                            'loss_consistency', 0) + cons.detach() / n_views_f
+                        stat_dict[f'loss_view{views[step]}'] = stat_dict.get(
+                            f'loss_view{views[step]}', 0) + loss.detach()
+
+                    scaled_loss = loss / (accum_steps * len(micro_batches))
+                    if cons is not None:
+                        global_it = (epoch - 1) * iters_per_epoch + batch_idx + 1
+                        lam = consistency_weight * min(1.0, global_it / cons_warm)
+                        world_size = (dist.get_world_size()
+                                      if dist.is_initialized() else 1)
+                        n_views_f = float(len(micro_batches))
+                        scaled_loss = scaled_loss + lam * cons / (
+                            accum_steps * n_views_f * world_size)
+                        stat_dict['cons_lambda'] = stat_dict.get(
+                            'cons_lambda', 0) + lam / n_views_f
+                    if use_amp:
+                        scaler.scale(scaled_loss).backward()
+                    else:
+                        scaled_loss.backward()
+                end_points = view_points
 
             if sync_grads:
                 if use_amp:
@@ -632,6 +1064,14 @@ class BaseTrainTester:
                     optimizer.step()
                 optimizer.zero_grad(set_to_none=True)
                 scheduler.step()
+                if ema_model is not None:
+                    ema_d = float(getattr(args, 'ema_decay', 0.996))
+                    src_model = model.module if hasattr(model, 'module') else model
+                    with torch.no_grad():
+                        for p_ema, p_stu in zip(ema_model.parameters(), src_model.parameters()):
+                            p_ema.mul_(ema_d).add_(p_stu, alpha=1.0 - ema_d)
+                        for b_ema, b_stu in zip(ema_model.buffers(), src_model.buffers()):
+                            b_ema.copy_(b_stu)
 
             # Accumulate statistics and print out
             stat_dict = self._accumulate_stats(stat_dict, end_points)
@@ -643,9 +1083,10 @@ class BaseTrainTester:
                     f'Train: [{epoch}][{batch_idx + 1}/{len(train_loader)}]  '  # Train: [30][2000/2432]
                 )
                 self.logger.info(''.join([
-                    f'{key} {stat_dict[key] / (batch_idx + 1):.4f} \t'
+                    f'{key} {float(stat_dict[key]) / (batch_idx + 1):.4f} \t'
                     for key in sorted(stat_dict.keys())
-                    if 'loss' in key and 'proposal_' not in key
+                    if ('loss' in key or key.startswith('cons_'))
+                    and 'proposal_' not in key
                     and 'last_' not in key and 'head_' not in key
                 ])) # loss，loss_bbox，loss_ce，loss_sem_align，loss_giou，query_points_generation_loss
 
@@ -655,14 +1096,20 @@ class BaseTrainTester:
                 
                 if dist.get_rank() == 0:
                     for key in self.tensorboard.item["train_loss"]:
-                        self.tensorboard.item["train_loss"][key] = stat_dict[key] / (batch_idx + 1)
+                        self.tensorboard.item["train_loss"][key] = (
+                            float(stat_dict[key]) / (batch_idx + 1)
+                            if key in stat_dict else 0.0
+                        )
                     self.tensorboard.dump_tensorboard("train_loss", (epoch-1)*len(train_loader)+batch_idx+1)
 
         # tensorboard
         if dist.get_rank() == 0:
             # loss
             for key in self.tensorboard.item["train_loss"]:
-                self.tensorboard.item["train_loss"][key] = stat_dict[key] / len(train_loader)
+                self.tensorboard.item["train_loss"][key] = (
+                    float(stat_dict[key]) / len(train_loader)
+                    if key in stat_dict else 0.0
+                )
             self.tensorboard.dump_tensorboard("train_loss", (epoch-1)*len(train_loader)+batch_idx+1)
             # lr
             self.tensorboard.item["train_lr"]["lr_base"] = optimizer.param_groups[0]['lr']
@@ -685,11 +1132,6 @@ class BaseTrainTester:
         # STEP Forward pass
         end_points = model(inputs)
 
-        # from thop import profile
-        # macs, _ = profile(model, inputs=(inputs, ))
-        # print(f"Total FLOPs: {macs} (or {macs / 1e9} GFLOPs)")
-
-        # STEP Compute loss
         for key in batch_data:
             assert (key not in end_points)
             end_points[key] = batch_data[key]
@@ -705,7 +1147,7 @@ class BaseTrainTester:
         if (batch_idx + 1) % args.print_freq == 0:
             self.logger.info(f'Eval: [{batch_idx + 1}/{len(test_loader)}]  ')
             self.logger.info(''.join([
-                f'{key} {stat_dict[key] / (float(batch_idx + 1)):.4f} \t'
+                f'{key} {float(stat_dict[key]) / (batch_idx + 1):.4f} \t'
                 for key in sorted(stat_dict.keys())
                 if 'loss' in key and 'proposal_' not in key
                 and 'last_' not in key and 'head_' not in key

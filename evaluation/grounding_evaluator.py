@@ -12,63 +12,25 @@
 # ------------------------------------------------------------------------
 """A class to collect and evaluate language grounding results."""
 
+import numpy as np
 import torch
 
 from models.losses.set_criterion import _iou3d_par, box_cxcyczwhd_to_xyzxyz
 import utils.misc as misc
-import numpy as np
-import wandb
 
-def box2points(box):
-    """Convert box center/hwd coordinates to vertices (8x3)."""
-    x_min, y_min, z_min = (box[:, :3] - (box[:, 3:] / 2)).transpose(1, 0)
-    x_max, y_max, z_max = (box[:, :3] + (box[:, 3:] / 2)).transpose(1, 0)
-    return np.stack((
-        np.concatenate((x_min[:, None], y_min[:, None], z_min[:, None]), 1),
-        np.concatenate((x_min[:, None], y_max[:, None], z_min[:, None]), 1),
-        np.concatenate((x_max[:, None], y_min[:, None], z_min[:, None]), 1),
-        np.concatenate((x_max[:, None], y_max[:, None], z_min[:, None]), 1),
-        np.concatenate((x_min[:, None], y_min[:, None], z_max[:, None]), 1),
-        np.concatenate((x_min[:, None], y_max[:, None], z_max[:, None]), 1),
-        np.concatenate((x_max[:, None], y_min[:, None], z_max[:, None]), 1),
-        np.concatenate((x_max[:, None], y_max[:, None], z_max[:, None]), 1)
-    ), axis=1)
 
-def softmax(x):
-    """Numpy function for softmax."""
-    shape = x.shape
-    probs = np.exp(x - np.max(x, axis=len(shape) - 1, keepdims=True))
-    probs /= np.sum(probs, axis=len(shape) - 1, keepdims=True)
-    return probs
-
-# BRIEF Evaluator
 class GroundingEvaluator:
-    """
-    Evaluate language grounding.
-
-    Args:
-        only_root (bool): detect only the root noun
-        thresholds (list): IoU thresholds to check
-        topks (list): k to evaluate top--k accuracy
-        prefixes (list): names of layers to evaluate
-    """
+    """Evaluate 3D language grounding accuracies and mask IoU."""
 
     def __init__(self, only_root=True, thresholds=[0.25, 0.5],
-                 topks=[1, 5, 10], prefixes=[], filter_non_gt_boxes=False, logger=None, model=None):
+                 topks=[1, 5, 10], prefixes=[], logger=None):
         """Initialize accumulators."""
         self.only_root = only_root
         self.thresholds = thresholds
         self.topks = topks
         self.prefixes = prefixes
-        self.filter_non_gt_boxes = filter_non_gt_boxes
         self.reset()
         self.logger = logger
-        self.model = model
-        self.visualization_pred = False
-        self.visualization_gt = False
-        self.bad_case_visualization = False
-        self.kps_points_visualization = False
-        self.bad_case_threshold = 0.15
 
     def reset(self):
         """Reset accumulators to empty."""
@@ -234,54 +196,24 @@ class GroundingEvaluator:
         assert (pred_size < 0).sum() == 0
         pred_bbox = torch.cat([pred_center, pred_size], dim=-1) # ([B, 256, 6])
 
-        # Highest scoring box -> iou
         for bid in range(len(positive_map)):
-            is_correct = None
-            if self.filter_non_gt_boxes:  # this works only for the target box
-                ious, _ = _iou3d_par(
-                    box_cxcyczwhd_to_xyzxyz(
-                        end_points['all_detected_boxes'][bid][
-                            end_points['all_detected_bbox_label_mask'][bid]
-                        ]
-                    ),  # (gt, 6)
-                    box_cxcyczwhd_to_xyzxyz(pred_bbox[bid])  # (Q, 6)
-                )  # (gt, Q)
-                is_correct = (ious.max(0)[0] > 0.25) * 1.0
-            
-            # Keep scores for annotated objects only
             num_obj = int(end_points['box_label_mask'][bid].sum())
             pmap = positive_map[bid, :num_obj]
             scores_main = (
-                sem_scores[bid].unsqueeze(0)    
-                * pmap.unsqueeze(1)             
+                sem_scores[bid].unsqueeze(0)
+                * pmap.unsqueeze(1)
             ).sum(-1)
 
-            # score
             pmap_modi = modify_positive_map[bid, :1]
             pmap_pron = pron_positive_map[bid, :1]
             pmap_other = other_entity_map[bid, :1]
-            pmap_rel = rel_positive_map[bid, :1]    # num_obj
-            scores_modi = (
-                sem_scores[bid].unsqueeze(0)    
-                * pmap_modi.unsqueeze(1)             
-            ).sum(-1)
-            scores_pron = (
-                sem_scores[bid].unsqueeze(0)    
-                * pmap_pron.unsqueeze(1)             
-            ).sum(-1)
-            scores_other = (
-                sem_scores[bid].unsqueeze(0)    
-                * pmap_other.unsqueeze(1)             
-            ).sum(-1)
-            scores_rel = (
-                sem_scores[bid].unsqueeze(0)    
-                * pmap_rel.unsqueeze(1)             
-            ).sum(-1)
+            pmap_rel = rel_positive_map[bid, :1]
+            scores_modi = (sem_scores[bid].unsqueeze(0) * pmap_modi.unsqueeze(1)).sum(-1)
+            scores_pron = (sem_scores[bid].unsqueeze(0) * pmap_pron.unsqueeze(1)).sum(-1)
+            scores_other = (sem_scores[bid].unsqueeze(0) * pmap_other.unsqueeze(1)).sum(-1)
+            scores_rel = (sem_scores[bid].unsqueeze(0) * pmap_rel.unsqueeze(1)).sum(-1)
 
             scores = scores_main + scores_modi + scores_pron + scores_rel - scores_other
-
-            if is_correct is not None:
-                scores = scores * is_correct[None]
 
             top = scores.argsort(1, True)[:, :10]
             pbox = pred_bbox[bid, top.reshape(-1)]
@@ -331,158 +263,35 @@ class GroundingEvaluator:
         sem_scores = sem_scores.to(sem_scores_.device)
         sem_scores[:, :sem_scores_.size(1), :sem_scores_.size(2)] = sem_scores_ # ([B, P=256, L=256])
 
-        # Highest scoring box -> iou
         for bid in range(len(positive_map)):
-            is_correct = None
-            if self.filter_non_gt_boxes:  # this works only for the target box
-                ious, _ = _iou3d_par(
-                    box_cxcyczwhd_to_xyzxyz(
-                        end_points['all_detected_boxes'][bid][
-                            end_points['all_detected_bbox_label_mask'][bid]
-                        ]
-                    ),  # (gt, 6)
-                    box_cxcyczwhd_to_xyzxyz(pred_bbox[bid])  # (Q, 6)
-                )  # (gt, Q)
-                is_correct = (ious.max(0)[0] > 0.25) * 1.0
-            
-            # Keep scores for annotated objects only
             num_obj = int(end_points['box_label_mask'][bid].sum())
             pmap = positive_map[bid, :num_obj]
             scores_main = (
-                sem_scores[bid].unsqueeze(0)  # (1, Q, 256)
-                * pmap.unsqueeze(1)  # (obj, 1, 256)
-            ).sum(-1)  # (obj, Q)
-            
-            # score
+                sem_scores[bid].unsqueeze(0)
+                * pmap.unsqueeze(1)
+            ).sum(-1)
+
             pmap_modi = modify_positive_map[bid, :1]
             pmap_pron = pron_positive_map[bid, :1]
             pmap_other = other_entity_map[bid, :1]
-            pmap_auxi = auxi_entity_positive_map[bid, :1]
             pmap_rel = rel_positive_map[bid, :1]
-            scores_modi = (
-                sem_scores[bid].unsqueeze(0)    
-                * pmap_modi.unsqueeze(1)             
-            ).sum(-1)
-            scores_pron = (
-                sem_scores[bid].unsqueeze(0)    
-                * pmap_pron.unsqueeze(1)             
-            ).sum(-1)
-            scores_other = (
-                sem_scores[bid].unsqueeze(0)    
-                * pmap_other.unsqueeze(1)             
-            ).sum(-1)
-            scores_auxi = (
-                sem_scores[bid].unsqueeze(0)    
-                * pmap_auxi.unsqueeze(1)             
-            ).sum(-1)
-            scores_rel = (
-                sem_scores[bid].unsqueeze(0)    
-                * pmap_rel.unsqueeze(1)             
-            ).sum(-1)
+            scores_modi = (sem_scores[bid].unsqueeze(0) * pmap_modi.unsqueeze(1)).sum(-1)
+            scores_pron = (sem_scores[bid].unsqueeze(0) * pmap_pron.unsqueeze(1)).sum(-1)
+            scores_other = (sem_scores[bid].unsqueeze(0) * pmap_other.unsqueeze(1)).sum(-1)
+            scores_rel = (sem_scores[bid].unsqueeze(0) * pmap_rel.unsqueeze(1)).sum(-1)
 
-            # total score
             scores = scores_main + scores_modi + scores_pron + scores_rel - scores_other
 
-            if is_correct is not None:
-                scores = scores * is_correct[None]
-
-            # 10 predictions per gt box
-            top = scores.argsort(1, True)[:, :10]  # (obj, 10)
+            top = scores.argsort(1, True)[:, :10]
             pbox = pred_bbox[bid, top.reshape(-1)]
 
-            # IoU
             ious, _ = _iou3d_par(
-                box_cxcyczwhd_to_xyzxyz(gt_bboxes[bid][:num_obj]),  # (obj, 6)
-                box_cxcyczwhd_to_xyzxyz(pbox)  # (obj*10, 6)
-            )  # (obj, obj*10)
+                box_cxcyczwhd_to_xyzxyz(gt_bboxes[bid][:num_obj]),
+                box_cxcyczwhd_to_xyzxyz(pbox)
+            )
             ious = ious.reshape(top.size(0), top.size(0), top.size(1))
             ious = ious[torch.arange(len(ious)), torch.arange(len(ious))]
 
-            # Check for bad cases
-            if self.bad_case_visualization:
-                wandb.init(project="vis", name="badcase")
-                bad_cases = ious < self.bad_case_threshold  # Here you set your bad_case_threshold
-                if bad_cases.any():
-                    # Get point cloud and original color
-                    point_cloud = end_points['point_clouds'][bid]
-                    og_color = end_points['og_color'][bid]
-                    point_cloud[:, 3:] = (og_color + torch.tensor([109.8, 97.2, 83.8]).cuda() / 256) * 256
-                    target_name = end_points['target_name'][bid]
-                    utterances = end_points['utterances'][bid]
-
-                    # Get all boxes and predicted boxes
-                    topk_boxes = 0
-                    all_bboxes = end_points['all_bboxes'][bid].cpu()
-                    pbox_bad_cases = pbox[bad_cases[0]].cpu()[topk_boxes].unsqueeze(0)  # top 1
-                    gt_box = gt_bboxes[bid].cpu()
-
-                    # Convert boxes to points for visualization
-                    all_boxes_points = box2points(all_bboxes[..., :6])  # all boxes
-                    gt_box = box2points(gt_box[..., :6])  # gt boxes
-                    pbox_bad_cases_points = box2points(pbox_bad_cases[..., :6])
-
-                    # Log bad case visualization to wandb
-                    wandb.log({
-                        "bad_case_point_scene": wandb.Object3D({
-                            "type": "lidar/beta",
-                            "points": point_cloud,
-                            "boxes": np.array(
-                                [  # actual boxes
-                                    {
-                                        "corners": c.tolist(),
-                                        "label": "actual",
-                                        "color": [0, 255, 0]
-                                    }
-                                    for c in gt_box
-                                ]
-                                + [  # predicted boxes
-                                    {
-                                        "corners": c.tolist(),
-                                        "label": "predicted",
-                                        "color": [255, 0, 0]
-                                    }
-                                    for c in pbox_bad_cases_points
-                                ]
-                            )
-                        }),
-                        "target_name": wandb.Html(target_name),
-                        "utterance": wandb.Html(utterances),
-                    })
-
-            # Check for kps points
-            if self.kps_points_visualization:
-                wandb.init(project="vis", name="kps_points")
-                point_cloud = end_points['point_clouds'][bid]
-                og_color = end_points['og_color'][bid]
-                point_cloud[:, 3:] = (og_color + torch.tensor([109.8, 97.2, 83.8]).cuda() / 256) * 256
-                kps_points = end_points['query_points_xyz'][bid]
-                red = torch.zeros((256, 3)).cuda()
-                red[:, 0] = 255.0
-                kps_points = torch.cat([kps_points, red], dim=1)
-                total_point = torch.cat([point_cloud, kps_points], dim=0)
-                utterances = end_points['utterances'][bid]
-                gt_box = gt_bboxes[bid].cpu()
-                gt_box = box2points(gt_box[..., :6])
-
-                wandb.log({
-                        "kps_point_scene": wandb.Object3D({
-                            "type": "lidar/beta",
-                            "points": total_point,
-                            "boxes": np.array(
-                                [
-                                    {
-                                        "corners": c.tolist(),
-                                        "label": "target",
-                                        "color": [0, 255, 0]
-                                    }
-                                    for c in gt_box
-                                ]
-                            )
-                        }),
-                        "utterance": wandb.Html(utterances),
-                    })
-
-            # step Measure IoU>threshold, ious are (obj, 10)
             for t in self.thresholds:
                 thresholded = ious > t
                 for k in self.topks:
@@ -576,184 +385,85 @@ class GroundingEvaluator:
             sem_scores_[:, :, :sem_scores.shape[-1]] = sem_scores
             sem_scores = sem_scores_
 
-        # Parse predictions
-        if self.model == "ThreeDRefTR_SP":
-            pred_masks = []
-            for bs in range(len(end_points['last_pred_masks'])):
-                pred_masks_ = end_points['last_pred_masks'][bs].unsqueeze(0)  # ([1, 256, super_num])
-                pred_masks_ = (pred_masks_.sigmoid() > 0.5).int()
-                superpoints = end_points['superpoints'][bs].unsqueeze(0)  # (1, 50000)
-                pred_masks_ = torch.gather(pred_masks_, 2, superpoints.unsqueeze(1).expand(-1, 256, -1))  # (1, 256, 50000)
-                pred_masks.append(pred_masks_.squeeze(0))
+        pred_masks = []
+        for bs in range(len(end_points['last_pred_masks'])):
+            pred_masks_ = end_points['last_pred_masks'][bs]
+            adaptive_weight = end_points['adaptive_weights'][bs]
+            sp_pred_masks_ = end_points['sp_last_pred_masks'][bs].unsqueeze(0)
+            pred_masks_ = (adaptive_weight * pred_masks_ + (1 - adaptive_weight) * sp_pred_masks_).sigmoid()
+            pred_masks_ = (pred_masks_ > 0.5).int()
+            superpoints = end_points['superpoints'][bs].unsqueeze(0)
+            pred_masks_ = torch.gather(pred_masks_, 2, superpoints.unsqueeze(1).expand(-1, 256, -1))
+            pred_masks.append(pred_masks_.squeeze(0))
+        pred_masks = torch.stack(pred_masks, dim=0)
 
-            pred_masks = torch.stack(pred_masks, dim=0)  # (B, 256, 50000)
-        elif self.model == "ThreeDRefTR_HR":
-            pred_masks = end_points['last_pred_masks'] # ([B, 256, 50000])
-            pred_masks = (pred_masks.sigmoid() > 0.5).int()
-        
-        else:#默认与ThreeDRefTR_SP格式相同
-            pred_masks = []
-            for bs in range(len(end_points['last_pred_masks'])):
-                pred_masks_ = end_points['last_pred_masks'][bs] # ([1, 256, super_num])
-                adaptive_weight=end_points['adaptive_weights'][bs]
-                sp_pred_masks_=end_points['sp_last_pred_masks'][bs].unsqueeze(0)
-                pred_masks_=(adaptive_weight*pred_masks_+(1-adaptive_weight)*sp_pred_masks_).sigmoid()
-                pred_masks_ = (pred_masks_ > 0.5).int()
-                superpoints = end_points['superpoints'][bs].unsqueeze(0)  # (1, 50000)
-                pred_masks_ = torch.gather(pred_masks_, 2, superpoints.unsqueeze(1).expand(-1, 256, -1))  # (1, 256, 50000)
-                pred_masks.append(pred_masks_.squeeze(0))
-            pred_masks = torch.stack(pred_masks, dim=0)  # (B, 256, 50000)
-
-        # Highest scoring box -> iou
         for bid in range(len(positive_map)):
-            is_correct = None
-            
-            # Keep scores for annotated objects only
             num_obj = int(end_points['box_label_mask'][bid].sum())
             pmap = positive_map[bid, :num_obj]
-            scores_main = (
-                sem_scores[bid].unsqueeze(0)    
-                * pmap.unsqueeze(1)             
-            ).sum(-1)
+            scores_main = (sem_scores[bid].unsqueeze(0) * pmap.unsqueeze(1)).sum(-1)
 
-            # score
             pmap_modi = modify_positive_map[bid, :1]
             pmap_pron = pron_positive_map[bid, :1]
             pmap_other = other_entity_map[bid, :1]
-            pmap_rel = rel_positive_map[bid, :1]    # num_obj
-            scores_modi = (
-                sem_scores[bid].unsqueeze(0)    
-                * pmap_modi.unsqueeze(1)             
-            ).sum(-1)
-            scores_pron = (
-                sem_scores[bid].unsqueeze(0)    
-                * pmap_pron.unsqueeze(1)             
-            ).sum(-1)
-            scores_other = (
-                sem_scores[bid].unsqueeze(0)    
-                * pmap_other.unsqueeze(1)             
-            ).sum(-1)
-            scores_rel = (
-                sem_scores[bid].unsqueeze(0)    
-                * pmap_rel.unsqueeze(1)             
-            ).sum(-1)
-
-            scores = scores_main + scores_modi + scores_pron + scores_rel - scores_other  # [1, 256]
-
-            if is_correct is not None:
-                scores = scores * is_correct[None]
-
-            top = scores.argsort(1, True)[:, :1]  # top-1 mask
-            pmasks = pred_masks[bid, top.reshape(-1)]
-
-            # comupte mask iou
-            iou_score_pos = self.calculate_masks_iou(pmasks, gt_masks[bid])
-            # print("{:.14f}".format(iou_score_pos))
-            self.gts['mask_pos'] += 1
-            self.dets['mask_pos'] += iou_score_pos
-
-
-    # BRIEF semantic alignment
-    def evaluate_masks_by_sem_align(self, end_points, prefix):
-        """
-        Evaluate masks IoU by semantic alignment.
-
-        Args:
-            end_points (dict): contains predictions and gt
-            prefix (str): layer name
-        """
-        # step get the position label and GT box 
-        positive_map, modify_positive_map, pron_positive_map, other_entity_map, \
-            auxi_entity_positive_map, rel_positive_map, gt_masks = self._parse_gt_mask(end_points)    
-        
-        # Parse predictions
-        if self.model == "ThreeDRefTR_SP":
-            pred_masks = []
-            for bs in range(len(end_points['last_pred_masks'])):
-                pred_masks_ = end_points['last_pred_masks'][bs].unsqueeze(0)  # ([1, 256, super_num])
-                pred_masks_ = (pred_masks_.sigmoid() > 0.5).int()
-                superpoints = end_points['superpoints'][bs].unsqueeze(0)  # (1, 50000)
-                pred_masks_ = torch.gather(pred_masks_, 2, superpoints.unsqueeze(1).expand(-1, 256, -1))  # (1, 256, 50000)
-                pred_masks.append(pred_masks_.squeeze(0))
-
-            pred_masks = torch.stack(pred_masks, dim=0)  # (B, 256, 50000)
-        elif self.model == "ThreeDRefTR_HR":
-            pred_masks = end_points['last_pred_masks'] # ([B, 256, 50000])
-            pred_masks = (pred_masks.sigmoid() > 0.5).int()
-        else:
-            pred_masks = []
-            for bs in range(len(end_points['last_pred_masks'])):
-                pred_masks_ = end_points['last_pred_masks'][bs]  # ([1, 256, super_num])
-                sp_pred_masks_=end_points['sp_last_pred_masks'][bs].unsqueeze(0)
-                adaptive_weight=end_points['adaptive_weights'][bs]
-                pred_masks_=(adaptive_weight*pred_masks_+(1-adaptive_weight)*sp_pred_masks_).sigmoid()
-                pred_masks_ = (pred_masks_> 0.5).int()
-                superpoints = end_points['superpoints'][bs].unsqueeze(0)  # (1, 50000)
-                pred_masks_ = torch.gather(pred_masks_, 2, superpoints.unsqueeze(1).expand(-1, 256, -1))  # (1, 256, 50000)
-                pred_masks.append(pred_masks_.squeeze(0))
-            pred_masks = torch.stack(pred_masks, dim=0)  # (B, 256, 50000)
-
-        
-        # step compute similarity between vision and text
-        proj_tokens = end_points['proj_tokens']             # text feature   (B, 256, 64)
-        proj_queries = end_points[f'{prefix}proj_queries']  # vision feature (B, 256, 64)
-        sem_scores = torch.matmul(proj_queries, proj_tokens.transpose(-1, -2))  # similarity ([B, 256, L]) 
-        sem_scores_ = (sem_scores / 0.07).softmax(-1)                           # softmax ([B, 256, L])
-        sem_scores = torch.zeros(sem_scores_.size(0), sem_scores_.size(1), 256) # ([B, 256, 256])
-        sem_scores = sem_scores.to(sem_scores_.device)
-        sem_scores[:, :sem_scores_.size(1), :sem_scores_.size(2)] = sem_scores_ # ([B, P=256, L=256])
-
-        # Highest scoring box -> iou
-        for bid in range(len(positive_map)):
-            is_correct = None
-            
-            # Keep scores for annotated objects only
-            num_obj = int(end_points['box_label_mask'][bid].sum())
-            pmap = positive_map[bid, :num_obj]
-            scores_main = (
-                sem_scores[bid].unsqueeze(0)  # (1, Q, 256)
-                * pmap.unsqueeze(1)  # (obj, 1, 256)
-            ).sum(-1)  # (obj, Q)
-            
-            # score
-            pmap_modi = modify_positive_map[bid, :1]
-            pmap_pron = pron_positive_map[bid, :1]
-            pmap_other = other_entity_map[bid, :1]
-            pmap_auxi = auxi_entity_positive_map[bid, :1]
             pmap_rel = rel_positive_map[bid, :1]
-            scores_modi = (
-                sem_scores[bid].unsqueeze(0)    
-                * pmap_modi.unsqueeze(1)             
-            ).sum(-1)
-            scores_pron = (
-                sem_scores[bid].unsqueeze(0)    
-                * pmap_pron.unsqueeze(1)             
-            ).sum(-1)
-            scores_other = (
-                sem_scores[bid].unsqueeze(0)    
-                * pmap_other.unsqueeze(1)             
-            ).sum(-1)
-            scores_auxi = (
-                sem_scores[bid].unsqueeze(0)    
-                * pmap_auxi.unsqueeze(1)             
-            ).sum(-1)
-            scores_rel = (
-                sem_scores[bid].unsqueeze(0)    
-                * pmap_rel.unsqueeze(1)             
-            ).sum(-1)
+            scores_modi = (sem_scores[bid].unsqueeze(0) * pmap_modi.unsqueeze(1)).sum(-1)
+            scores_pron = (sem_scores[bid].unsqueeze(0) * pmap_pron.unsqueeze(1)).sum(-1)
+            scores_other = (sem_scores[bid].unsqueeze(0) * pmap_other.unsqueeze(1)).sum(-1)
+            scores_rel = (sem_scores[bid].unsqueeze(0) * pmap_rel.unsqueeze(1)).sum(-1)
 
-            # total score
             scores = scores_main + scores_modi + scores_pron + scores_rel - scores_other
-
-            if is_correct is not None:
-                scores = scores * is_correct[None]
 
             top = scores.argsort(1, True)[:, :1]
             pmasks = pred_masks[bid, top.reshape(-1)]
 
-            # compute IoU
+            iou_score_pos = self.calculate_masks_iou(pmasks, gt_masks[bid])
+            self.gts['mask_pos'] += 1
+            self.dets['mask_pos'] += iou_score_pos
+
+    def evaluate_masks_by_sem_align(self, end_points, prefix):
+        """Evaluate masks IoU by semantic alignment."""
+        positive_map, modify_positive_map, pron_positive_map, other_entity_map, \
+            _, rel_positive_map, gt_masks = self._parse_gt_mask(end_points)
+
+        pred_masks = []
+        for bs in range(len(end_points['last_pred_masks'])):
+            pred_masks_ = end_points['last_pred_masks'][bs]
+            sp_pred_masks_ = end_points['sp_last_pred_masks'][bs].unsqueeze(0)
+            adaptive_weight = end_points['adaptive_weights'][bs]
+            pred_masks_ = (adaptive_weight * pred_masks_ + (1 - adaptive_weight) * sp_pred_masks_).sigmoid()
+            pred_masks_ = (pred_masks_ > 0.5).int()
+            superpoints = end_points['superpoints'][bs].unsqueeze(0)
+            pred_masks_ = torch.gather(pred_masks_, 2, superpoints.unsqueeze(1).expand(-1, 256, -1))
+            pred_masks.append(pred_masks_.squeeze(0))
+        pred_masks = torch.stack(pred_masks, dim=0)
+
+        proj_tokens = end_points['proj_tokens']
+        proj_queries = end_points[f'{prefix}proj_queries']
+        sem_scores = torch.matmul(proj_queries, proj_tokens.transpose(-1, -2))
+        sem_scores_ = (sem_scores / 0.07).softmax(-1)
+        sem_scores = torch.zeros(sem_scores_.size(0), sem_scores_.size(1), 256, device=sem_scores_.device)
+        sem_scores[:, :sem_scores_.size(1), :sem_scores_.size(2)] = sem_scores_
+
+        for bid in range(len(positive_map)):
+            num_obj = int(end_points['box_label_mask'][bid].sum())
+            pmap = positive_map[bid, :num_obj]
+            scores_main = (sem_scores[bid].unsqueeze(0) * pmap.unsqueeze(1)).sum(-1)
+
+            pmap_modi = modify_positive_map[bid, :1]
+            pmap_pron = pron_positive_map[bid, :1]
+            pmap_other = other_entity_map[bid, :1]
+            pmap_rel = rel_positive_map[bid, :1]
+            scores_modi = (sem_scores[bid].unsqueeze(0) * pmap_modi.unsqueeze(1)).sum(-1)
+            scores_pron = (sem_scores[bid].unsqueeze(0) * pmap_pron.unsqueeze(1)).sum(-1)
+            scores_other = (sem_scores[bid].unsqueeze(0) * pmap_other.unsqueeze(1)).sum(-1)
+            scores_rel = (sem_scores[bid].unsqueeze(0) * pmap_rel.unsqueeze(1)).sum(-1)
+
+            scores = scores_main + scores_modi + scores_pron + scores_rel - scores_other
+
+            top = scores.argsort(1, True)[:, :1]
+            pmasks = pred_masks[bid, top.reshape(-1)]
+
             iou_score_sem = self.calculate_masks_iou(pmasks, gt_masks[bid])
-            # print("{:.14f}".format(iou_score_sem))
             self.gts['mask_sem'] += 1
             self.dets['mask_sem'] += iou_score_sem
 
@@ -798,81 +508,6 @@ class GroundingEvaluator:
                     self.dets['unique50_mask'] += 1
                 else:
                     self.dets['multi50_mask'] += 1
-
-            # visualization for pres mask and box
-            if self.visualization_pred:
-                wandb.init(project="vis", name="pred")
-                point_cloud = end_points['point_clouds'][bid]
-                og_color = end_points['og_color'][bid]
-                point_cloud[:, 3:] = (og_color + torch.tensor([109.8, 97.2, 83.8]).cuda() / 256) * 256
-                red = torch.tensor([255.0, 0.0, 0.0]).cuda()
-
-                pred_center = end_points[f'{prefix}center'][bid]
-                pred_size = end_points[f'{prefix}pred_size'][bid]
-                pred_bbox = torch.cat([pred_center, pred_size], dim=-1).cpu()[top.reshape(-1)]
-
-                utterances = end_points['utterances'][bid]
-                pred_bbox = box2points(pred_bbox[..., :6])
-
-                mask_idx = pmasks[0] == 1
-                pred_cloud = point_cloud
-                pred_cloud[mask_idx, 3:] = red
-
-                wandb.log({
-                        "point_scene": wandb.Object3D({
-                            "type": "lidar/beta",
-                            "points": pred_cloud,
-                            "boxes": np.array(
-                                [ 
-                                    {
-                                        "corners": c.tolist(),
-                                        "label": "predicted",
-                                        "color": [0, 0, 255]
-                                    }
-                                    for c in pred_bbox
-                                ]
-                            )
-                        }),
-                        "utterance": wandb.Html(utterances),
-                    })
-                
-
-            # visualization for gt mask and box
-            if self.visualization_gt:
-                wandb.init(project="vis", name="gt")
-                point_cloud = end_points['point_clouds'][bid]
-                og_color = end_points['og_color'][bid]
-                point_cloud[:, 3:] = (og_color + torch.tensor([109.8, 97.2, 83.8]).cuda() / 256) * 256
-                blue = torch.tensor([0.0, 0.0, 255.0]).cuda()
-
-                gt_center = end_points['center_label'][bid, :, 0:3]       
-                gt_size = end_points['size_gts'][bid]                        
-                gt_box = torch.cat([gt_center, gt_size], dim=-1).cpu()
-
-                utterances = end_points['utterances'][bid]
-                gt_box = box2points(gt_box[..., :6])
-
-                gt_cloud = point_cloud
-                gt_mask_idx = gt_masks[bid][0] == 1
-                gt_cloud[gt_mask_idx, 3:] = blue
-
-                wandb.log({
-                        "point_scene": wandb.Object3D({
-                            "type": "lidar/beta",
-                            "points": gt_cloud,
-                            "boxes": np.array(
-                                [
-                                    {
-                                        "corners": c.tolist(),
-                                        "label": "target",
-                                        "color": [0, 255, 0]
-                                    }
-                                    for c in gt_box
-                                ]
-                            )
-                        }),
-                        "utterance": wandb.Html(utterances),
-                    })
             
 
     # BRIEF Get the postion label of the decoupled text component.

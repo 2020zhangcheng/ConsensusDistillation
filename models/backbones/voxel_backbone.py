@@ -147,10 +147,6 @@ def sector_fps(points, num_sampled_points, num_sectors):
 class MeanVFE(nn.Module):
     def __init__(self, **kwargs):
         super().__init__()
-        # self.num_point_features = num_point_features
-
-    # def get_output_feature_dim(self):
-    #     return self.num_point_features
 
     def forward(self, batch_dict, **kwargs):
         """
@@ -308,10 +304,8 @@ class HeightCompression(nn.Module):
 
         encoded_spconv_tensor = batch_dict['encoded_spconv_tensor']
         spatial_features = encoded_spconv_tensor.dense()
-        # print(f'spatial_features shape: {spatial_features.shape}')
         N, C, D, H, W = spatial_features.shape
         spatial_features = spatial_features.view(N, C * D, H, W)
-        # batch_dict['spatial_features'] = spatial_features
         batch_dict['spatial_features'] = self.BEV_compressor(spatial_features)
         batch_dict['spatial_features_stride'] = batch_dict['encoded_spconv_tensor_stride']
         return batch_dict
@@ -566,15 +560,6 @@ class VoxelSetAbstraction(nn.Module):
         for k, src_name in enumerate(self.SA_layer_names):
             cur_coords = batch_dict['multi_scale_3d_features'][src_name].indices
             cur_features = batch_dict['multi_scale_3d_features'][src_name].features.contiguous()
-            if not self.training:
-                # Ball query truncates neighbors in storage order; spconv row order is unstable.
-                spatial_shape = batch_dict['multi_scale_3d_features'][src_name].spatial_shape
-                sort_key = cur_coords[:, 0].to(torch.int64)
-                for axis, extent in enumerate(spatial_shape, start=1):
-                    sort_key = sort_key * int(extent) + cur_coords[:, axis].to(torch.int64)
-                order = torch.argsort(sort_key)
-                cur_coords = cur_coords[order]
-                cur_features = cur_features[order].contiguous()
 
             xyz = common_utils.get_voxel_centers(
                 cur_coords[:, 1:4], downsample_times=self.downsample_times_map[src_name],

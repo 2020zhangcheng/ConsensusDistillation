@@ -6,13 +6,11 @@
 # ------------------------------------------------------------------------
 """Annotation parsing: token positive maps, box<->points and scene graphs."""
 
-import numpy as np
 import torch
 
 from . import sng_parser
 
 
-# BRIEF Construct position label(map)
 def get_positive_map(tokenized, tokens_positive):
     positive_map = torch.zeros((len(tokens_positive), 256), dtype=torch.float)  # ([positive], 256])
     for j, tok_list in enumerate(tokens_positive):
@@ -43,33 +41,6 @@ def get_positive_map(tokenized, tokens_positive):
     return positive_map.numpy()
 
 
-def box2points(box):
-    """Convert box center/hwd coordinates to vertices (8x3)."""
-    x_min, y_min, z_min = (box[:, :3] - (box[:, 3:] / 2)).transpose(1, 0)
-    x_max, y_max, z_max = (box[:, :3] + (box[:, 3:] / 2)).transpose(1, 0)
-    return np.stack((
-        np.concatenate((x_min[:, None], y_min[:, None], z_min[:, None]), 1),
-        np.concatenate((x_min[:, None], y_max[:, None], z_min[:, None]), 1),
-        np.concatenate((x_max[:, None], y_min[:, None], z_min[:, None]), 1),
-        np.concatenate((x_max[:, None], y_max[:, None], z_min[:, None]), 1),
-        np.concatenate((x_min[:, None], y_min[:, None], z_max[:, None]), 1),
-        np.concatenate((x_min[:, None], y_max[:, None], z_max[:, None]), 1),
-        np.concatenate((x_max[:, None], y_min[:, None], z_max[:, None]), 1),
-        np.concatenate((x_max[:, None], y_max[:, None], z_max[:, None]), 1)
-    ), axis=1)
-
-
-def points2box(box):
-    """Convert vertices (Nx8x3) to box center/hwd coordinates (Nx6)."""
-    return np.concatenate((
-        (box.min(1) + box.max(1)) / 2,
-        box.max(1) - box.min(1)
-    ), axis=1)
-
-
-#########################
-# BRIEF Text decoupling #
-#########################
 def Scene_graph_parse(annos):
     print('Begin text decoupling......')
     for anno in annos:

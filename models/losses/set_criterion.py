@@ -99,40 +99,6 @@ def generalized_box_iou3d(boxes1, boxes2):
     return iou - (volume - union) / volume
 
 
-# (可以加在 generalized_box_iou3d 函数附近)
-def calculate_diou_3d(boxes1, boxes2):
-    """
-    Computes 3D DIoU.
-    boxes1, boxes2: [N, 6] and [M, 6] in xyzxyz format.
-    Returns a [N, M] pairwise matrix of DIoU values.
-    """
-    assert (boxes1[:, 3:] >= boxes1[:, :3]).all()
-    assert (boxes2[:, 3:] >= boxes2[:, :3]).all()
-    
-    # 1. Get IoU (使用您已有的 _iou3d_par)
-    iou, _ = _iou3d_par(boxes1, boxes2) # [N, M]
-
-    # 2. Find the smallest enclosing box
-    lt = torch.min(boxes1[:, None, :3], boxes2[:, :3]) # [N, M, 3]
-    rb = torch.max(boxes1[:, None, 3:], boxes2[:, 3:]) # [N, M, 3]
-    wh = (rb - lt).clamp(min=0) # [N, M, 3]
-    
-    # 3. Calculate squared diagonal of enclosing box (c^2)
-    c2 = wh[:, :, 0]**2 + wh[:, :, 1]**2 + wh[:, :, 2]**2 + 1e-6 # [N, M]
-
-    # 4. Calculate squared distance between centers (rho^2)
-    center1 = (boxes1[:, :3] + boxes1[:, 3:]) / 2 # [N, 3]
-    center2 = (boxes2[:, :3] + boxes2[:, 3:]) / 2 # [M, 3]
-    
-    rho2 = (center1[:, None, 0] - center2[:, 0])**2 + \
-           (center1[:, None, 1] - center2[:, 1])**2 + \
-           (center1[:, None, 2] - center2[:, 2])**2 # [N, M]
-
-    # 5. Calculate DIoU = IoU - (rho^2 / c^2)
-    diou = iou - (rho2 / c2)
-    return diou
-
-
 class SigmoidFocalClassificationLoss(nn.Module):
     """
     Sigmoid focal cross entropy loss.
@@ -474,17 +440,12 @@ class SetCriterion(nn.Module):
             offset += len(targets[i]["boxes"])
         tgt_idx = torch.cat(tgt_idx)
 
-        # NOTE constract the position label of the target object
         tgt_pos = positive_map[tgt_idx]
         mod_pos = modify_positive_map[tgt_idx]
         pron_pos = pron_positive_map[tgt_idx]
         other_pos = other_entity_map[tgt_idx]
         rel_pos = rel_positive_map[tgt_idx]
-        # TODO ScanRefer & NR3D
-        tgt_weight_pos = tgt_pos * 0.6 + mod_pos * 0.2 + pron_pos * 0.2 + rel_pos*0.1
-        # TODO SR3D (5:1:1:1)/8 = 0.625: 0.125: 0.125: 0.125
-        if outputs["language_dataset"][0] == "sr3d":
-            tgt_weight_pos = tgt_pos * 0.625 + mod_pos * 0.125 + pron_pos * 0.125 + rel_pos * 0.125
+        tgt_weight_pos = tgt_pos * 0.6 + mod_pos * 0.2 + pron_pos * 0.2 + rel_pos * 0.1
 
         # mask, keep the positive term
         pos_mask = tgt_pos + mod_pos + pron_pos + rel_pos + other_pos
@@ -542,19 +503,6 @@ class SetCriterion(nn.Module):
 
         losses['loss_bbox'] = loss_bbox.sum() / num_boxes
         losses['loss_giou'] = loss_giou.sum() / num_boxes
-
-        # # +++ 添加新的 DIoU Loss +++
-        # # 1. 计算 DIoU (使用您在步骤1中添加的函数)
-        # diou_values = torch.diag(calculate_diou_3d(
-        #     box_cxcyczwhd_to_xyzxyz(src_boxes),
-        #     box_cxcyczwhd_to_xyzxyz(target_boxes)
-        # ))
-        
-        # # 2. DIoU Loss = 1 - DIoU
-        # loss_diou = 1 - diou_values
-        
-        # losses = {}
-        # losses['loss_diou'] = loss_diou.sum() / num_boxes # <-- 添加新的 loss
 
         return losses
 
@@ -885,51 +833,48 @@ def compute_hungarian_loss(end_points, num_decoder_layers, set_criterion,
         for b in range(gt_labels.shape[0])
     ]
 
-    loss_ce, loss_bbox, loss_giou, loss_sem_align, loss_mask, loss_dice, sp_loss_mask,sp_loss_dice,corresponding_loss_mask,adaptive_weight_loss_mask, adaptive_weight_loss_dice,corresponding_loss_dice= 0, 0, 0, 0, 0, 0 ,0 ,0,0,0,0,0
-    # loss_diou = 0
-    # loss_ce, loss_bbox, loss_giou, loss_sem_align, loss_mask, loss_dice = 0, 0, 0, 0, 0, 0 
+    loss_ce, loss_bbox, loss_giou, loss_sem_align, loss_mask, loss_dice, sp_loss_mask, sp_loss_dice, corresponding_loss_mask, adaptive_weight_loss_mask, adaptive_weight_loss_dice, corresponding_loss_dice = 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
     for prefix in prefixes:
         output = {}
         if 'proj_tokens' in end_points:
-            output['proj_tokens'] = end_points['proj_tokens']           
+            output['proj_tokens'] = end_points['proj_tokens']
             output['proj_queries'] = end_points[f'{prefix}proj_queries']
             output['tokenized'] = end_points['tokenized']
 
-        # STEP Get predicted boxes and labels
-        pred_center = end_points[f'{prefix}center']     # B, K, 3
-        pred_size = end_points[f'{prefix}pred_size']    # (B,K,3) (l,w,h)
+        pred_center = end_points[f'{prefix}center']
+        pred_size = end_points[f'{prefix}pred_size']
         pred_bbox = torch.cat([pred_center, pred_size], dim=-1)
-        pred_logits = end_points[f'{prefix}sem_cls_scores']     # (B, Q, n_class)
+        pred_logits = end_points[f'{prefix}sem_cls_scores']
         output['pred_logits'] = pred_logits
         output["pred_boxes"] = pred_bbox
         output["superpoints"] = end_points["superpoints"]
-        output["language_dataset"] = end_points["language_dataset"] # dataset
+        output["language_dataset"] = end_points["language_dataset"]
         if is_multi_mask:
             output["pred_masks"] = end_points[f"{prefix}pred_masks"]
         else:
             if prefix == 'last_':
                 output["pred_masks"] = end_points["last_pred_masks"]
-                output["sp_pred_masks"]=end_points["sp_last_pred_masks"]
-                output["adaptive_weights"]=end_points['adaptive_weights']
-                output['super_xyz_list']=end_points['super_xyz_list']
+                output["sp_pred_masks"] = end_points["sp_last_pred_masks"]
+                output["adaptive_weights"] = end_points['adaptive_weights']
+                output['super_xyz_list'] = end_points['super_xyz_list']
 
-        # NOTE Compute all the requested losses, forward
-        losses, _ = set_criterion(output, target)
+        losses, indices = set_criterion(output, target)
+        if prefix == 'last_':
+            end_points['last_match_indices'] = indices
         for loss_key in losses.keys():
             end_points[f'{prefix}_{loss_key}'] = losses[loss_key]
         loss_ce += losses.get('loss_ce', 0)
         loss_bbox += losses['loss_bbox']
         loss_giou += losses.get('loss_giou', 0)
-        # loss_diou += losses.get('loss_diou', 0)
         loss_mask += losses.get('loss_mask')
         loss_dice += losses.get('loss_dice')
-        sp_loss_mask+=losses.get('sp_loss_mask')
-        sp_loss_dice+=losses.get('sp_loss_dice')
-        corresponding_loss_mask+=losses.get('corresponding_loss_mask')
-        corresponding_loss_dice+=losses.get('corresponding_loss_dice')
-        adaptive_weight_loss_mask+= losses.get('adaptive_weight_loss_mask')
-        adaptive_weight_loss_dice+=losses.get('adaptive_weight_loss_dice')
-        
+        sp_loss_mask += losses.get('sp_loss_mask')
+        sp_loss_dice += losses.get('sp_loss_dice')
+        corresponding_loss_mask += losses.get('corresponding_loss_mask')
+        corresponding_loss_dice += losses.get('corresponding_loss_dice')
+        adaptive_weight_loss_mask += losses.get('adaptive_weight_loss_mask')
+        adaptive_weight_loss_dice += losses.get('adaptive_weight_loss_dice')
+
         if 'proj_tokens' in end_points:
             loss_sem_align += losses['loss_sem_align']
 
@@ -940,7 +885,6 @@ def compute_hungarian_loss(end_points, num_decoder_layers, set_criterion,
     else:
         query_points_generation_loss = 0.0
 
-    # total loss
     weight = 1
     if end_points["language_dataset"][0] == "scanrefer":
         weight = 0.5
@@ -949,15 +893,14 @@ def compute_hungarian_loss(end_points, num_decoder_layers, set_criterion,
             weight * loss_ce
             + 10 * loss_bbox
             + 2 * loss_giou
-            # + 10 * loss_diou
             + weight * loss_sem_align
-        ) + 10 * loss_mask + 2 * loss_dice 
-        +5*sp_loss_mask + sp_loss_dice + 10*corresponding_loss_mask + 2*corresponding_loss_dice + 10*adaptive_weight_loss_mask + 2*adaptive_weight_loss_dice
+        ) + 10 * loss_mask + 2 * loss_dice
+        + 5 * sp_loss_mask + sp_loss_dice + 10 * corresponding_loss_mask + 2 * corresponding_loss_dice
+        + 10 * adaptive_weight_loss_mask + 2 * adaptive_weight_loss_dice
     )
     end_points['loss_ce'] = loss_ce
     end_points['loss_bbox'] = loss_bbox
     end_points['loss_giou'] = loss_giou
-    # end_points['loss_diou'] = loss_diou
     end_points['query_points_generation_loss'] = query_points_generation_loss
     end_points['loss_sem_align'] = loss_sem_align
     end_points['loss'] = loss
@@ -965,9 +908,9 @@ def compute_hungarian_loss(end_points, num_decoder_layers, set_criterion,
     end_points['loss_dice'] = loss_dice
     end_points['sp_loss_mask'] = sp_loss_mask
     end_points['sp_loss_dice'] = sp_loss_dice
-    end_points['corresponding_loss_mask']=corresponding_loss_mask
-    end_points['corresponding_loss_dice']=corresponding_loss_dice
-    end_points['adaptive_weight_loss_mask']=adaptive_weight_loss_mask
-    end_points['adaptive_weight_loss_dice']=adaptive_weight_loss_dice
-    
+    end_points['corresponding_loss_mask'] = corresponding_loss_mask
+    end_points['corresponding_loss_dice'] = corresponding_loss_dice
+    end_points['adaptive_weight_loss_mask'] = adaptive_weight_loss_mask
+    end_points['adaptive_weight_loss_dice'] = adaptive_weight_loss_dice
+
     return loss, end_points

@@ -66,7 +66,6 @@ class GradualWarmupScheduler(_LRScheduler):
         self.__dict__.update(state_dict)
         self.after_scheduler.load_state_dict(after_scheduler_state)
 
-# BRIEF scheduler.
 def get_scheduler(optimizer, n_iter_per_epoch, args):
     if "cosine" in args.lr_scheduler:
         scheduler = CosineAnnealingLR(

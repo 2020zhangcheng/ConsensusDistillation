@@ -8,67 +8,12 @@
 # Copyright (c) 2021 Ze Liu. All Rights Reserved.
 # Licensed under the MIT License.
 # ------------------------------------------------------------------------
-"""Seed/box prediction heads: objectness, center, size and semantic scores."""
+"""Box prediction heads: center, size and semantic token scores."""
 
 import numpy as np
 import torch.nn as nn
-import torch.nn.functional as F
-
-from pointnet2.pointnet2_utils import gather_operation
-
-# BRIEF Object candidate point prediction from seed point features.
-class PointsObjClsModule(nn.Module):
-
-    def __init__(self, seed_feature_dim):
-        """
-        Object candidate point prediction from seed point features.
-
-        Args:
-            seed_feature_dim: int
-                number of channels of seed point features
-        """
-        super().__init__()
-        self.in_dim = seed_feature_dim
-        self.conv1 = nn.Conv1d(self.in_dim, self.in_dim, 1)
-        self.bn1 = nn.BatchNorm1d(self.in_dim)
-        self.conv2 = nn.Conv1d(self.in_dim, self.in_dim, 1)
-        self.bn2 = nn.BatchNorm1d(self.in_dim)
-        self.conv3 = nn.Conv1d(self.in_dim, 1, 1)
-
-    def forward(self, seed_features):
-        """ Forward pass.
-
-        Arguments:
-            seed_features: (batch_size, feature_dim, num_seed) Pytorch tensor
-        Returns:
-            logits: (batch_size, 1, num_seed)
-        """
-        net = F.relu(self.bn1(self.conv1(seed_features)))
-        net = F.relu(self.bn2(self.conv2(net)))
-        logits = self.conv3(net)  # (batch_size, 1, num_seed)
-
-        return logits
 
 
-class GeneralSamplingModule(nn.Module):
-    def __init__(self):
-        super().__init__()
-
-    def forward(self, xyz, features, sample_inds):
-        """
-        Args:
-            xyz: (B,K,3)
-            features: (B,C,K)
-        """
-        xyz_flipped = xyz.transpose(1, 2).contiguous()
-        new_xyz = gather_operation(
-            xyz_flipped, sample_inds
-        ).transpose(1, 2).contiguous()
-        new_features = gather_operation(features, sample_inds).contiguous()
-
-        return new_xyz, new_features, sample_inds
-
-# BRIEF predict object position, size and class.
 class ThreeLayerMLP(nn.Module):
     """A 3-layer MLP with normalization and dropout."""
 
@@ -90,7 +35,6 @@ class ThreeLayerMLP(nn.Module):
         """Forward pass, x can be (B, dim, N)."""
         return self.net(x)
 
-# BRIEF predict head.
 class ClsAgnosticPredictHead(nn.Module):
     def __init__(self, num_class, num_heading_bin, num_proposal,
                  seed_feat_dim=256, objectness=True, heading=False,

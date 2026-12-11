@@ -1,7 +1,4 @@
-import argparse
 from collections import defaultdict
-from datasets.joint_det_dataset import Joint3DDataset
-
 from functools import partial
 
 import numpy as np
@@ -15,13 +12,6 @@ try:
     import cumm.tensorview as tv
 except:
     pass
-
-# parser = argparse.ArgumentParser()
-# parser.add_argument('--data_root', required=True)
-# args, _ = parser.parse_known_args()
-
-# Joint3DDataset(split='train', data_path=args.data_root)
-# Joint3DDataset(split='val', data_path=args.data_root)
 
 
 class VoxelGeneratorWrapper():

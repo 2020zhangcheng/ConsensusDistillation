@@ -1,11 +1,7 @@
 import os
-import sys
-import time
-import numpy as np
 
-import torch
+from tensorboardX import SummaryWriter
 
-from tensorboardX import SummaryWriter  # tensorboard --logdir=./output/tensorboard --port 3090
 
 class TensorBoard():
     def __init__(self, out_dir, distributed_rank):
@@ -29,11 +25,8 @@ class TensorBoard():
     
     def dump_tensorboard(self, phase, timestamp):
         log = {
-            # phase:[value]
-            "loss": ["loss", "loss_bbox", "loss_ce", "loss_sem_align", "loss_giou", \
-                "query_points_generation_loss", "loss_mask", "loss_dice"],
-            # "loss": ["loss", "loss_ce", "loss_sem_align", "loss_diou", \
-            #     "query_points_generation_loss", "loss_mask", "loss_dice"],
+            "loss": ["loss", "loss_bbox", "loss_ce", "loss_sem_align", "loss_giou",
+                     "query_points_generation_loss", "loss_mask", "loss_dice"],
             "score": ["soft_token_0.25", "soft_token_0.5", "contrastive_0.25", "contrastive_0.5"],
             "learning_rate": ["lr_base", "lr_pointnet"]
         }

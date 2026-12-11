@@ -1,0 +1,11 @@
+data/
+logs/
+log/
+OpenPCDet/
+pointnet2/
+reports/
+tensorboard_output/
+segmentator/
+__pycache__/
+*.pyc
+visualization/
